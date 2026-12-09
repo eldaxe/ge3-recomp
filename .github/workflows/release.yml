@@ -1,7 +1,8 @@
 name: release
 
 # Pushing a tag vX.Y.Z builds the APK, signs it with the project's release key (repository secrets) and attaches it to
-# the GitHub release of that tag (created if missing), its notes the tag's own message (an annotated tag's).
+# the GitHub release of that tag (created if missing), its notes the tag's own message (an annotated tag's; a tag
+# pushed again over an existing release updates its notes too).
 on:
   push:
     tags: ['v*']
@@ -81,9 +82,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1 ||
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            # A tag pushed again (a release made over): its notes become the new tag's message
+            git fetch -q origin "+refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+            notes=$(git for-each-ref "refs/tags/$GITHUB_REF_NAME" --format='%(contents)')
+            if [ -n "$notes" ]; then gh release edit "$GITHUB_REF_NAME" --notes "$notes"; fi
+          else
             gh release create "$GITHUB_REF_NAME" --verify-tag --title "God Eater 3 port $GITHUB_REF_NAME" \
               --notes-from-tag
+          fi
           gh release upload "$GITHUB_REF_NAME" build/ge3port-"${GITHUB_REF_NAME}"*.apk --clobber
           # (a tag deleted and pushed again leaves its release as a draft: publish it again)
           gh release edit "$GITHUB_REF_NAME" --draft=false
