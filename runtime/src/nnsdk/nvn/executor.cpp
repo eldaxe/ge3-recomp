@@ -3599,6 +3599,11 @@ private:
         // Su hueco en la arena (sin el desfase de la dirección): al tirarlo vuelve a overlay_free_ (ver make_overlay).
         VkDeviceSize slot_offset = 0, slot_size = 0;
         uint8_t* slot_data = nullptr;
+        // DMI (interruptor dmi): su VkBuffer envuelve memoria del juego importada, no un hueco de la arena:
+        // slot_size queda a 0, data es la propia memoria del juego y la reserva se retira por retired_ al tirarlo
+        // (erase_overlay y clear_overlays). Lo que la GPU escribe cae ya en la memoria del juego.
+        VkDeviceMemory direct_memory = VK_NULL_HANDLE;
+        uint64_t direct_base = 0;
         bool merged = false;  // hecho por merge_overlays (une rangos: que la CPU lo tire es lo que la unión puede empeorar)
         // <datos>/vigilar_overlays: sus páginas vigiladas (nnsdk/watch.h); overlay_unchanged mira si alguna se escribió
         // antes de pasar a la huella.
@@ -3620,6 +3625,7 @@ private:
     // por una lectura (un SSBO o el origen de una copia que cae en parte en lo de la GPU), que meten en la unión bytes que
     // solo escribe la CPU: si la CPU los reescribe sin un comando, la unión entera se tira.
     bool keep_gpu_overlays_ = true, merge_reads_ = true;
+    bool dmi_overlays_ = false;  // DMI: los overlays nuevos se importan en vez de copiarse (read_flags)
     bool stencil_off_ = false;   // DEPURACIÓN: interruptor sin_stencil (pipelines sin stencil test)
     bool logic_off_ = false;     // interruptor sin_logica: pipelines sin la operación lógica del juego (como antes)
     bool logic_or_off_ = false;  // interruptor sin_or_emulado: sin logicOp, el OR del juego se queda en COPY (como antes)
@@ -3932,6 +3938,13 @@ private:
             if (overlay_free_.size() >= kMaxFreeSlots) overlay_free_.erase(overlay_free_.begin());  // el más viejo se pierde
             overlay_free_.push_back({o.buffer, o.slot_offset, o.slot_size, o.slot_data, submitted_.load(std::memory_order_relaxed) + 1});
         }
+        if (const Overlay& o = it->second; o.direct_memory) {  // DMI: no es un hueco de la arena: se retira como lo importado
+            Retired r;
+            r.submit = submitted_.load(std::memory_order_relaxed) + 1;
+            r.buffer = o.buffer;
+            r.direct_memory = o.direct_memory;
+            retired_.push_back(r);
+        }
         return overlays_.erase(it);
     }
     void compact_overlays();
@@ -3959,6 +3972,14 @@ private:
     bool alloc_overlay_slot(VkDeviceSize need, Staging::Alloc* a, VkDeviceSize* slot_size, uint64_t size);
     void clear_overlays() {
         skin_forget_all();  // skinning adelantado: las paletas se vuelven a apuntar (y a ganar su ventana)
+        for (const auto& [address, o] : overlays_)  // DMI: lo importado no vive en la arena que se vacía: se retira
+            if (o.direct_memory) {
+                Retired r;
+                r.submit = submitted_.load(std::memory_order_relaxed) + 1;
+                r.buffer = o.buffer;
+                r.direct_memory = o.direct_memory;
+                retired_.push_back(r);
+            }
         overlays_.clear();
         overlay_free_.clear();  // sus huecos son de la arena que se vacía
         memset(overlay_filter_, 0, sizeof overlay_filter_);
@@ -4000,6 +4021,9 @@ private:
     // El overlay de un rango que escribe un shader (lo crea si hace falta). may_copy = false con un render pass abierto
     // o con descriptores ya grabados: sin copias en la GPU, así que no se une con los que solapa (se sustituyen, como antes).
     const Overlay* make_overlay(uint64_t address, uint64_t size, VkDeviceSize* offset, bool may_copy = true);
+    // DMI: importa [address, address + size) y deja en a el VkBuffer que lo envuelve (offset = dirección - base
+    // alineada, data = la propia memoria del juego); false: el overlay sale de la arena, como siempre.
+    bool try_import_overlay(uint64_t address, uint64_t size, Staging::Alloc* a, VkDeviceMemory* memory, uint64_t* base);
     // Un overlay nuevo de [address, address+size) con lo de los overlays de la GPU que caen enteros dentro copiado encima,
     // en la GPU (cierra el render pass). nullptr si no hace falta (ninguno que conservar) o no se puede (tope, sin sitio,
     // sin_conservar_overlays). for_read: lo pide una lectura (hasta kMergeReadMax, y sin tirar nada de la GPU).
@@ -6465,6 +6489,7 @@ void Executor::read_flags() {
     buffer_cache_.set_flat(!NVN_FLAG("sin_indice_vertices"));
     buffer_cache_.prefetch = !NVN_FLAG("sin_adelanto_vertices");
     buffer_cache_.dmi = NVN_FLAG("dmi") && dmi_available();
+    dmi_overlays_ = buffer_cache_.dmi;
     overlay_bits_on_ = !NVN_FLAG("sin_bits_overlays");
     watch_overlays_ = NVN_FLAG("vigilar_overlays");
     memo_pipeline_ = !NVN_FLAG("sin_memo_pipeline");
@@ -16380,6 +16405,40 @@ void Executor::rescue_fresh_straddlers(uint64_t address, uint64_t size) {
                 logged);
 }
 
+// DMI (ver la declaración): el rango se alinea a páginas, se importa entero y el VkBuffer se enlaza a la reserva
+// importada con los mismos usos que una arena de staging, para que descriptores, copias y barreras lo traten igual.
+// Cualquier paso que falle deja el overlay en la arena, como siempre.
+bool Executor::try_import_overlay(uint64_t address, uint64_t size, Staging::Alloc* a, VkDeviceMemory* memory, uint64_t* base) {
+    if (!dmi_available()) return false;
+    static const long page = sysconf(_SC_PAGESIZE);
+    const uint64_t from = address & ~static_cast<uint64_t>(page - 1);
+    const uint64_t to = (address + size + page - 1) & ~static_cast<uint64_t>(page - 1);
+    VkContext* c = vk();
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bi.size = to - from;
+    bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT;
+    if (vkCreateBuffer(c->device, &bi, nullptr, &buffer) != VK_SUCCESS) return false;
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(c->device, buffer, &req);
+    VkDeviceMemory imported_memory = VK_NULL_HANDLE;
+    if (!(req.memoryTypeBits & (1u << dmi_memory_type())) ||
+        !dmi_import(reinterpret_cast<void*>(static_cast<uintptr_t>(from)), to - from, &imported_memory) ||
+        vkBindBufferMemory(c->device, buffer, imported_memory, 0) != VK_SUCCESS) {
+        if (imported_memory) dmi_free(imported_memory);
+        vkDestroyBuffer(c->device, buffer, nullptr);
+        return false;
+    }
+    a->buffer = buffer;
+    a->offset = address - from;
+    a->data = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(address));
+    *memory = imported_memory;
+    *base = from;
+    return true;
+}
+
 const Executor::Overlay* Executor::make_overlay(uint64_t address, uint64_t size, VkDeviceSize* offset, bool may_copy) {
     if (const Overlay* o = find_overlay(address, size, offset)) return o;
     if (size + 256 > kStagingChunk) return nullptr;
@@ -16419,10 +16478,13 @@ const Executor::Overlay* Executor::make_overlay(uint64_t address, uint64_t size,
         }
     Staging::Alloc a;
     VkDeviceSize slot_size = 0;
-    if (!alloc_overlay_slot(size + 256, &a, &slot_size, size)) return nullptr;
-    const VkDeviceSize skew = address & 255;
+    VkDeviceMemory direct_memory = VK_NULL_HANDLE;
+    uint64_t direct_base = 0;
+    const bool imported = dmi_overlays_ && try_import_overlay(address, size, &a, &direct_memory, &direct_base);
+    if (!imported && !alloc_overlay_slot(size + 256, &a, &slot_size, size)) return nullptr;
+    const VkDeviceSize skew = imported ? 0 : (address & 255);
     std::unique_lock wb_lock(wb_mutex_);  // sin una entrega a medias en lo que se copia
-    memcpy(a.data + skew, reinterpret_cast<const void*>(address), size);
+    if (!imported) memcpy(a.data + skew, reinterpret_cast<const void*>(address), size);
     // La referencia para la devolución (copia de lo de la CPU y vigilancia de sus páginas) solo con con_devolver: sin
     // ella eran un memcpy y una reserva del tamaño del overlay y un mprotect de sus páginas por overlay nuevo, y luego
     // las escrituras de la CPU del juego en esas páginas saltaban (SIGSEGV) para nada. Los overlays creados con la
@@ -16433,7 +16495,9 @@ const Executor::Overlay* Executor::make_overlay(uint64_t address, uint64_t size,
     o.offset = a.offset + skew;
     o.data = a.data + skew;
     o.size = size;
-    o.slot_offset = a.offset, o.slot_size = slot_size, o.slot_data = a.data;
+    o.slot_offset = imported ? 0 : a.offset, o.slot_size = imported ? 0 : slot_size, o.slot_data = imported ? nullptr : a.data;
+    o.direct_memory = direct_memory;
+    o.direct_base = direct_base;
     filter_overlay(address, size, +1);
     o.cpu_hash = overlay_hash(reinterpret_cast<const uint8_t*>(address), size);
     o.checked = submit_index_;
