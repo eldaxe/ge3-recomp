@@ -374,16 +374,21 @@ final class SettingsMenu {
     private void buildDisplay() {
         // (runtime: nnsdk/oe.cpp, desired_language: game_language in ge3.ini, a Nintendo language code)
         header(tr("Game", "游戏"));
-        final String[] codes = {null, "en-US", "ja", "fr", "de", "it", "es", "ko", "zh-Hant", "zh-Hans"};
+        // The languages GOD EATER 3 has (its control.nacp): no Simplified Chinese, which comes as a text mod over the
+        // Traditional Chinese text (an old zh-Hans setting is dropped: the game showed English with it)
+        final String[] codes = {null, "en-US", "ja", "fr", "de", "it", "es", "ko", "zh-Hant"};
+        if ("zh-Hans".equals(ini.get("game_language"))) ini.set("game_language", null);
         choice(tr("Game language", "游戏语言"),
                 tr("The language of the game's text and menus. It has no option of its own: on the Switch it follows the "
                         + "console's language, here your phone's (System). A language the game doesn't have falls back to "
                         + "the nearest one it has. Text mods made over the English text (such as Indonesian translations) "
-                        + "need English. The game restarts to apply it (asked first).",
+                        + "need English; a Simplified Chinese mod made over the Traditional Chinese text needs Traditional "
+                        + "Chinese. The game restarts to apply it (asked first).",
                         "游戏文字和菜单的语言。游戏本身没有语言选项：在 Switch 上跟随主机语言，这里跟随手机语言（系统）。"
-                                + "游戏没有的语言会改用最接近的语言。基于英文文本制作的文字模组（例如印尼语翻译）需要选英语。需要重启游戏生效（会先询问）。"),
+                                + "游戏没有的语言会改用最接近的语言。基于英文文本制作的文字模组（例如印尼语翻译）需要选英语；"
+                                + "基于繁体中文文本制作的简体中文模组需要选繁体中文。需要重启游戏生效（会先询问）。"),
                 new String[] {tr("System", "系统"), "English", "日本語", "Français", "Deutsch", "Italiano", "Español", "한국어",
-                        "繁體中文", "简体中文"},
+                        "繁體中文"},
                 () -> {
                     String v = ini.get("game_language");
                     for (int i = 1; i < codes.length; i++)
