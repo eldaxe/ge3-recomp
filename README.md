@@ -25,6 +25,16 @@ has not run on a device yet: the first launches will show what still has to be d
 
 Pick both on the start screen; the app finds them in the folder you choose.
 
+## Language and translation mods
+
+The game has no language option: it follows the system's. **Settings → Display → Game language** picks one (System
+follows your phone's); the game restarts to apply it.
+
+Translation mods made of loose files (a `romfs/resource/...` or `resource/...` tree, such as Indonesian packs over the
+English text, `resource/common/database/text/us/`) go in through **Settings → Mods → Import** as a .zip, .rar or .7z; the
+game takes those files over the ones in its archives. Set Game language to the one the mod replaces (English for
+`text/us/`).
+
 ## Reporting a problem
 
 Settings → Debug → Bug report makes `ge3-report.zip` (log, settings and the shader cache list). Send that.

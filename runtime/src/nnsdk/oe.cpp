@@ -74,10 +74,17 @@ alignas(16) unsigned char g_message_event[0x40];
 // Configuración de rendimiento por modo (la de serie del portátil: 1020 MHz de CPU, 384 de GPU).
 int g_performance_config[2] = {0x00010000, 0x00020000};
 
-// El idioma que pide el juego: el de Android traducido a los que trae MH Rise en su control.nacp (japonés,
-// inglés de EE. UU., francés, alemán, italiano, español de España y de Latinoamérica, ruso, coreano y chino
-// tradicional y simplificado). Se puede forzar con <datos>/idioma.txt (un código de Nintendo: "es", "es-419"…).
+// The language the game asks for (it has no option of its own: it follows the console's). The settings menu's Game
+// language (game_language = a Nintendo code in ge3.ini: "en-US", "ja", "zh-Hans"…), else <data>/idioma.txt (the
+// same code, from before), else Android's own language made into the nearest of the console's (Japanese, English,
+// French, German, Italian, Spanish of Spain and Latin America, Russian, Korean, Chinese traditional and simplified).
+// supported_language() below then keeps it to the ones the game has.
 std::string desired_language() {
+    {
+        const nnsdk::ini::Values values = nnsdk::ini::read();
+        const auto it = values.find("game_language");
+        if (it != values.end() && !it->second.empty()) return it->second;
+    }
     const char* env = getenv("NIER_DATA");
     std::string path = std::string(env ? env : "/sdcard/NieR") + "/idioma.txt";
     if (FILE* f = fopen(path.c_str(), "r")) {
