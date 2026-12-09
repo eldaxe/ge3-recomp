@@ -155,12 +155,6 @@ settings::LanguageCode GetDesiredLanguage() {
         const std::string pedido = desired_language();
         std::string c = supported_language(pedido);
         printf("[oe] idioma: %s%s\n", c.c_str(), c == pedido ? "" : (" (pedido " + pedido + ", el juego no lo trae)").c_str());
-        // GOD EATER 3 (built before the SDK had zh-Hans and zh-Hant) only knows Chinese by the old codes: it compares
-        // the desired language with LanguageCode::Make of Japanese, AmericanEnglish, French, Spanish, German, Italian,
-        // Korean, Chinese ("zh-CN"), Taiwanese ("zh-TW"), Portuguese and BritishEnglish (main+0x10e5b70), and anything
-        // else is English. A console gives such a game the old code; so does this.
-        if (c == "zh-Hans") c = "zh-CN";
-        else if (c == "zh-Hant") c = "zh-TW";
         return c;
     }();
     settings::LanguageCode out{};

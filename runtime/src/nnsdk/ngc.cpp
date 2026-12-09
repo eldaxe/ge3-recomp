@@ -149,9 +149,7 @@ uint32_t language_pattern() {
     } kPatterns[] = {{"ja", 1 << 0},      {"en-US", 1 << 1},  {"fr-CA", 1 << 2}, {"es-419", 1 << 3},
                      {"en-GB", 1 << 4},   {"fr", 1 << 5},     {"de", 1 << 6},    {"it", 1 << 7},
                      {"es", 1 << 8},      {"nl", 1 << 9},     {"ko", 1 << 10},   {"zh-Hans", 1 << 11},
-                     {"pt", 1 << 12},     {"ru", 1 << 13},    {"pt-BR", 1 << 14}, {"zh-Hant", 1 << 15},
-                     // (GOD EATER 3 is given the old Chinese codes: oe.cpp, GetDesiredLanguage)
-                     {"zh-CN", 1 << 11},  {"zh-TW", 1 << 15}};
+                     {"pt", 1 << 12},     {"ru", 1 << 13},    {"pt-BR", 1 << 14}, {"zh-Hant", 1 << 15}};
     const settings::LanguageCode code = oe::GetDesiredLanguage();
     for (const auto& p : kPatterns)
         if (strncmp(code.string, p.code, sizeof code.string) == 0) return p.bit;
