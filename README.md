@@ -35,6 +35,9 @@ English text, `resource/common/database/text/us/`) go in through **Settings → 
 game takes those files over the ones in its archives. Set Game language to the one the mod replaces (English for
 `text/us/`).
 
+A file whose path isn't known can replace an archive entry by its hash: `resource/pkhash/<8 hex digits>[.ext]` in a mod
+takes the place of the entry with that key in the `.pkh` index (CRC-32/BZIP2 of the path the game asks for).
+
 ## Reporting a problem
 
 Settings → Debug → Bug report makes `ge3-report.zip` (log, settings and the shader cache list). Send that.

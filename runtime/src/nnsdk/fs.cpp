@@ -19,6 +19,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <cerrno>
@@ -757,8 +758,28 @@ namespace {
 
 struct ModIndex {
     std::map<std::string, std::string> files;  // lower-case "resource/..." -> the mod's own spelling
+    std::map<uint32_t, std::string> by_hash;    // resource/pkhash/<8 hex digits>[.ext]: the archive entry it replaces
     size_t pc_only = 0;                         // resource/target/win/...: the PC's formats, not the Switch's
 };
+
+// The archives' key for a path (the .pkh files hold only these): CRC-32 with the polynomial 0x04C11DB7, not reflected,
+// starting at ~0 and inverted at the end (CRC-32/BZIP2), over the path the game asks for (main+0x1060884, table at
+// main+0x187dfd8), as nnsdk_mod_redirect gets it.
+uint32_t archive_hash(const char* path) {
+    static const auto table = [] {
+        std::array<uint32_t, 256> t{};
+        for (uint32_t i = 0; i < 256; i++) {
+            uint32_t c = i << 24;
+            for (int k = 0; k < 8; k++) c = c & 0x80000000u ? (c << 1) ^ 0x04C11DB7u : c << 1;
+            t[i] = c;
+        }
+        return t;
+    }();
+    uint32_t c = 0xFFFFFFFFu;
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(path); *p; p++)
+        c = table[(c >> 24) ^ *p] ^ (c << 8);
+    return ~c;
+}
 
 std::string lower(std::string s) {
     for (char& c : s) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
@@ -777,6 +798,17 @@ void index_tree(const std::string& root, const std::string& rel, ModIndex& index
             index_tree(root, r, index);
         } else if (S_ISREG(st.st_mode)) {
             const std::string key = lower(r);
+            // A file named by the archive entry it replaces, for files whose path isn't known (GOD EATER 3's .pkh
+            // index has only hashes): resource/pkhash/0123abcd.u16
+            static constexpr char kHashDir[] = "resource/pkhash/";
+            if (key.rfind(kHashDir, 0) == 0 && key.find('/', sizeof kHashDir - 1) == std::string::npos) {
+                const std::string name = key.substr(sizeof kHashDir - 1);
+                char* end = nullptr;
+                const unsigned long h = strtoul(name.substr(0, 8).c_str(), &end, 16);
+                if (name.size() >= 8 && end && *end == 0 && (name.size() == 8 || name[8] == '.'))
+                    index.by_hash.emplace(static_cast<uint32_t>(h), r);
+                continue;
+            }
             if (key.rfind("resource/target/win/", 0) == 0) index.pc_only++;
             else index.files.emplace(key, r);
         }
@@ -788,6 +820,7 @@ const ModIndex& mod_index() {
     static const ModIndex index = [] {
         ModIndex i;
         for (const std::string& root : mod_roots()) index_tree(root, "resource", i);
+        if (!i.by_hash.empty()) printf("[mods] %zu archive entr(y/ies) replaced by hash (resource/pkhash/)\n", i.by_hash.size());
         if (!i.files.empty() || i.pc_only)
             printf("[mods] %zu file(s) the game will take from mods%s\n", i.files.size(),
                    i.pc_only ? (", " + std::to_string(i.pc_only) +
@@ -800,18 +833,28 @@ const ModIndex& mod_index() {
 
 }  // namespace
 
-extern "C" __attribute__((visibility("default"))) size_t nnsdk_mod_file_count() { return mod_index().files.size(); }
+extern "C" __attribute__((visibility("default"))) size_t nnsdk_mod_file_count() {
+    return mod_index().files.size() + mod_index().by_hash.size();
+}
 
 // path: the game's 256-byte buffer, "resource/..."
 extern "C" __attribute__((visibility("default"))) void nnsdk_mod_redirect(char* path) {
     const ModIndex& index = mod_index();
-    if (index.files.empty() || strncmp(path, "resource/", 9) != 0) return;
-    auto it = index.files.find(lower(path));
-    if (it == index.files.end() || it->second.size() + 5 >= 256) return;
+    if (index.files.empty() && index.by_hash.empty()) return;
+    const std::string* from = nullptr;
+    if (!index.files.empty() && strncmp(path, "resource/", 9) == 0) {
+        auto it = index.files.find(lower(path));
+        if (it != index.files.end()) from = &it->second;
+    }
+    if (!from && !index.by_hash.empty()) {
+        auto it = index.by_hash.find(archive_hash(path));
+        if (it != index.by_hash.end()) from = &it->second;
+    }
+    if (!from || from->size() + 5 >= 256) return;
     static std::atomic<int> logged{0};
-    if (logged++ < 64) printf("[mods] %s from a mod\n", path);
+    if (logged++ < 64) printf("[mods] %s from a mod (%s)\n", path, from->c_str());
     memcpy(path, "rom:/", 5);
-    memcpy(path + 5, it->second.c_str(), it->second.size() + 1);
+    memcpy(path + 5, from->c_str(), from->size() + 1);
 }
 
 namespace nnsdk {
