@@ -342,6 +342,10 @@ int ge3_chosen_lines() {
 }  // namespace nvn
 extern "C" __attribute__((visibility("default"))) volatile uint64_t nnsdk_ge3_handheld[3] = {
     1280ull | 720ull << 32, 1137ull | 640ull << 32, 0x3F638E393F800000ull};
+// 1 while the scene scale is ours: the game's own stores to it (its own dynamic resolution, loader/ge3_display.cpp
+// guard_scene_scale) are skipped then, so it stays what we set. It's ours from the first frame we see the scale on,
+// unless <data>/ge3_game_dynres (ge3.ini) gives it back to the game's dynamic resolution while nothing is chosen.
+extern "C" __attribute__((visibility("default"))) volatile uint32_t nnsdk_ge3_scale_ours = 0;
 namespace nvn {
 
 int ge3_target_width() {
@@ -420,21 +424,31 @@ void ge3_scene(SceneResolution& s, int64_t period_ns) {
     if (object < 0x10000 || (object & 7)) return;
     auto* scale = reinterpret_cast<volatile float*>(object + kGe3SceneScale);
     const float now_w = scale[0], now_h = scale[1];
-    if (!(now_w > 0.05f && now_w <= 4.0f && now_h > 0.05f && now_h <= 4.0f)) return;  // not what we know
+    // (0: the object made again while its own store of 1.0 was skipped by the guard; ours goes there)
+    const bool unset = now_w == 0.0f && now_h == 0.0f;
+    if (!unset && !(now_w > 0.05f && now_w <= 4.0f && now_h > 0.05f && now_h <= 4.0f)) return;  // not what we know
     const int target = ge3_target_lines(), chosen = ge3_chosen_lines();
     const float rate = regulate(s, period_ns);
-    // The scale is the game's own as long as nothing asks for another: it was forced to 1.0 (every half second since
-    // the live 3D resolution, every frame later) even with every setting at the game's own, and the game moves it
-    // itself (its own dynamic resolution): the passes of a frame then disagreed on the scene's size and parts of it
-    // flickered (black, or drawn at the other size) at 16:9 too. Now it's written only while a 3D resolution or our
-    // dynamic resolution asks for a size in docked mode; in handheld mode the sizes go through the handheld record
-    // and the scale is never ours. When it stops being ours, 1.0 goes back once.
+    // The game's own dynamic resolution is off: the scale is always ours (1.0 with nothing chosen, our dynamic
+    // resolution's steps with Dynamic resolution on). It moved the scale by itself (0.95, 0.75 x 0.95 in handheld),
+    // and every way of sharing it with ours (writing ours each frame, only while a size was chosen) left frames whose
+    // passes read different sizes: flicker. ge3_game_dynres gives it back to the game while nothing is chosen.
+    const bool game_dynres = NVN_FLAG("ge3_game_dynres");
     static float ours = -1.0f;  // what we last wrote (-1: the game's)
     static int game_logged = 0;
-    if (ours >= 0 && (now_w != ours || now_h != ours) && game_logged < 30) {
+    // The game has its own dynamic resolution: it moves this scale itself (0.95, 0.75 x 0.95 in handheld) as its GPU
+    // time goes. With ours written over it every frame the two took turns, and the passes of a frame read different
+    // sizes: the picture flickered at any chosen 3D resolution. Its stores are skipped while the scale is ours
+    // (nnsdk_ge3_scale_ours, loader/ge3_display.cpp guard_scene_scale); a change seen here anyway is one it missed.
+    if (ours >= 0 && !unset && (now_w != ours || now_h != ours) && game_logged < 30) {
         game_logged++;
-        NVN_LOG("[resolution] the game set its scene scale to %.3f x %.3f (ours %.3f)\n", now_w, now_h, ours);
+        NVN_LOG("[resolution] the game set its scene scale to %.3f x %.3f (ours %.3f): a store the guard missed\n", now_w,
+                now_h, ours);
     }
+    struct OwnedFlag {  // nnsdk_ge3_scale_ours follows `ours` on every return
+        const float& v;
+        ~OwnedFlag() { nnsdk_ge3_scale_ours = v >= 0 ? 1u : 0u; }
+    } owned_flag{ours};
     if (!nnsdk::tv_mode()) {
         // Handheld: the game's passes size the scene from its first handheld record (640 lines, as wide as the shape)
         // times this scale, 1.0 in the game. A chosen 3D resolution (or our dynamic resolution) is that scale; the
@@ -450,7 +464,7 @@ void ge3_scene(SceneResolution& s, int64_t period_ns) {
             return e && sscanf(e, "%d %d", &w, &h) == 2 && h > 0 && h < 1080;
         }();
         if (fit_width && want_scale >= 1.0f) want_scale = 0.9995f;
-        const bool needed = chosen > 0 || rate != 1.0f || fit_width;
+        const bool needed = chosen > 0 || rate != 1.0f || fit_width || !game_dynres;
         static float game_seen = -1.0f;
         static int game_seen_logged = 0;
         if (ours < 0 && now_w != game_seen) {
@@ -468,7 +482,7 @@ void ge3_scene(SceneResolution& s, int64_t period_ns) {
         return;
     }
     const float base = chosen > 0 && chosen < target ? static_cast<float>(chosen) / static_cast<float>(target) : 1.0f;
-    if (base == 1.0f && rate == 1.0f) {
+    if (base == 1.0f && rate == 1.0f && game_dynres) {
         if (ours >= 0) {
             scale[0] = 1.0f, scale[1] = 1.0f;
             ours = -1.0f;

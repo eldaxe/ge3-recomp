@@ -211,12 +211,85 @@ void handheld(Module& main, double shape) {
     printf("[aspect] GOD EATER 3: the handheld UI at the screen's shape too (main+0x1383fb4, 0x9fd130, 0x9fd4f8, 0xf0b718)\n");
 }
 
+// The game's own dynamic resolution writes the scene scale (the two floats at +0x3fd0 of the object at main+0x81341d8,
+// nnsdk/nvn/scene_resolution.cpp) as its GPU time goes: with the runtime writing its own there too, the two took
+// turns, so the passes of a frame read different sizes and the picture flickered. The game's is off: every float store
+// to +0x3fd0 / +0x3fd4 (str s / str d, from any base register but sp) goes through a stub that skips it while
+// nnsdk_ge3_scale_ours is set (from the first frame on: the runtime's 3D resolution and dynamic resolution own the
+// scale), and does it as before until then (the object's first 1.0) or with ge3_game_dynres. The stub keeps every
+// register: x16 is saved on the stack around the check.
+constexpr size_t kGuardBack = Module::kProbeAreaSize + 20480;  // 4 KB below the handheld stubs (kStubBack)
+
+void guard_scene_scale(Module& main) {
+    auto* flag = reinterpret_cast<volatile uint32_t*>(nnsdk_symbol("nnsdk_ge3_scale_ours"));
+    if (!flag) {
+        printf("[resolution] no nnsdk_ge3_scale_ours: the game's own scene-scale stores stay\n");
+        return;
+    }
+    auto* text = reinterpret_cast<uint32_t*>(main.base + main.seg_off[0]);
+    const size_t words = main.seg_size[0] / 4;
+    auto* stub = reinterpret_cast<uint32_t*>(main.patch_area + Module::kPatchAreaSize - kGuardBack);
+    const uint32_t* const stub_end = stub + 4096 / 4;
+    constexpr int kStubWords = 12;
+    int guarded = 0, seen_int = 0;
+    for (size_t i = 0; i < words; i++) {
+        const uint32_t w = text[i];
+        const uint32_t rn = (w >> 5) & 31, imm12 = (w >> 10) & 0xFFF;
+        size_t offset = 0;
+        if ((w & 0xFFC00000u) == 0xBD000000u) offset = imm12 * 4;        // str s, [xN, #imm]
+        else if ((w & 0xFFC00000u) == 0xFD000000u) offset = imm12 * 8;   // str d, [xN, #imm]
+        else if ((w & 0xFFC00000u) == 0xB9000000u || (w & 0xFFC00000u) == 0xF9000000u) {
+            const size_t o = imm12 * ((w & 0x40000000u) ? 8 : 4);        // str w / str x: logged, not guarded
+            if ((o == 0x3fd0 || o == 0x3fd4) && seen_int++ < 8)
+                printf("[resolution] integer store to +%#zx at main+%#zx (%08x): not guarded\n", o,
+                       static_cast<size_t>(main.seg_off[0] + i * 4), w);
+            continue;
+        } else {
+            continue;
+        }
+        if (rn == 31 || (offset != 0x3fd0 && offset != 0x3fd4)) continue;
+        if (stub + kStubWords > stub_end) {
+            printf("[resolution] scene-scale guard: no room for more stubs\n");
+            break;
+        }
+        uint32_t* site = &text[i];
+        const uint32_t* back = site + 1;
+        const intptr_t reach = reinterpret_cast<intptr_t>(site) - reinterpret_cast<intptr_t>(stub);
+        if (reach >= (128 << 20) || reach <= -(128 << 20)) {  // (out of a branch's reach: left as it is)
+            printf("[resolution] scene-scale store at main+%#zx: too far from the stubs, not guarded\n",
+                   static_cast<size_t>(main.seg_off[0] + i * 4));
+            continue;
+        }
+        stub[0] = 0xF81F0FF0u;                                   // str x16, [sp, #-16]!
+        stub[1] = 0x58000000u | (9u << 5) | 16;                  // ldr x16, stub+40 (the flag's address)
+        stub[2] = 0xB9400210u;                                   // ldr w16, [x16]
+        stub[3] = 0x35000000u | (4u << 5) | 16;                  // cbnz w16, stub+28 (ours: skip the store)
+        stub[4] = 0xF84107F0u;                                   // ldr x16, [sp], #16
+        stub[5] = w;                                             // the game's store
+        stub[6] = branch(&stub[6], back);
+        stub[7] = 0xF84107F0u;                                   // ldr x16, [sp], #16
+        stub[8] = branch(&stub[8], back);
+        stub[9] = 0xD503201Fu;                                   // nop
+        const uint64_t at = reinterpret_cast<uint64_t>(flag);
+        memcpy(&stub[10], &at, 8);
+        *site = branch(site, stub);
+        if (guarded < 16)
+            printf("[resolution] scene-scale store at main+%#zx (%08x, +%#zx) guarded\n",
+                   static_cast<size_t>(main.seg_off[0] + i * 4), w, offset);
+        guarded++;
+        stub += kStubWords;
+    }
+    printf("[resolution] GOD EATER 3: %d float store(s) to the scene scale guarded (the game's own dynamic resolution "
+           "is off: the runtime's 3D resolution and dynamic resolution set it)\n", guarded);
+}
+
 }  // namespace
 
 void configure(Module& main) {
     if (memcmp(main.build_id, kBuild, sizeof kBuild) != 0) return;
     set_shape(main);
     handheld(main, chosen_shape());
+    guard_scene_scale(main);
     const Choice* chosen = nullptr;
     for (const Choice& c : kChoices)
         if (nnsdk::ini::on(c.file)) chosen = &c;
