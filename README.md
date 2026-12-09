@@ -36,7 +36,9 @@ game takes those files over the ones in its archives. Set Game language to the o
 `text/us/`).
 
 A file whose path isn't known can replace an archive entry by its hash: `resource/pkhash/<8 hex digits>[.ext]` in a mod
-takes the place of the entry with that key in the `.pkh` index (CRC-32/BZIP2 of the path the game asks for).
+takes the place of the entry with that key in the `.pkh` index (CRC-32/BZIP2 of the path the game asks for). The port
+puts those files into the archive itself (a copy of its index pointing past the end of the `.pk`, read from
+`<data>/pkhash/`), since the game looks some files up by hash alone.
 
 ## Reporting a problem
 

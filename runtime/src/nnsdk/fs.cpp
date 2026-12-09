@@ -116,6 +116,10 @@ struct File {
     int fd;
     int mode;
     std::string path;  // DEPURACIÓN: para traza_fs
+    // A GOD EATER 3 archive (.pk) with mod files added after its end (archive_overlay): reads from base on come from
+    // overlay_fd, at offset - base
+    int overlay_fd = -1;
+    int64_t base = 0, overlay_size = 0;
 };
 struct Directory {
     std::vector<DirectoryEntry> entries;
@@ -314,6 +318,14 @@ void log_open(const char* path, bool ok) {
 
 }  // namespace
 
+// GOD EATER 3's archives with mod files in them (after the ModIndex section below)
+struct ArchiveOpen {
+    std::string host;  // the file to open in its place (a .pkh made for the mods), or empty: the game's own
+    int overlay_fd = -1;
+    int64_t base = 0, overlay_size = 0;
+};
+ArchiveOpen archive_overlay(const std::string& host);
+
 namespace nn::fs {
 
 void SetAllocator(void* (*)(size_t), void (*)(void*, size_t)) {}
@@ -510,15 +522,26 @@ Result OpenFile(FileHandle* out, const char* path, int mode) {
     bool writing = mode & (kOpenWrite | kOpenAppend);
     if (writing && m.read_only) return kWriteNotPermitted;
     if (writing && !p.empty()) backup(m, p);
-    int fd = p.empty() ? -1 : open(p.c_str(), (writing ? O_RDWR : O_RDONLY) | O_CLOEXEC);
+    ArchiveOpen archive;
+    if (!writing && !p.empty() && m.read_only) archive = archive_overlay(p);
+    const std::string& open_path = archive.host.empty() ? p : archive.host;
+    int fd = p.empty() ? -1 : open(open_path.c_str(), (writing ? O_RDWR : O_RDONLY) | O_CLOEXEC);
     log_open(path, fd >= 0);
-    if (fd < 0) return p.empty() ? kPathNotFound : from_errno();
-    out->handle = new File{fd, mode, path};
+    if (fd < 0) {
+        if (archive.overlay_fd >= 0) close(archive.overlay_fd);
+        return p.empty() ? kPathNotFound : from_errno();
+    }
+    File* f = new File{fd, mode, path};
+    f->overlay_fd = archive.overlay_fd;
+    f->base = archive.base;
+    f->overlay_size = archive.overlay_size;
+    out->handle = f;
     return ResultSuccess;
 }
 void CloseFile(FileHandle h) {
     auto* f = static_cast<File*>(h.handle);
     close(f->fd);
+    if (f->overlay_fd >= 0) close(f->overlay_fd);
     delete f;
 }
 // Los pak de rom: se leen a trozos al azar: pread directo, repetido si el kernel devuelve menos (señal o FUSE).
@@ -526,10 +549,27 @@ Result ReadFile(size_t* out, FileHandle h, int64_t offset, void* buffer, size_t 
     timespec t0;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     size_t done = 0;
-    int fd = static_cast<File*>(h.handle)->fd;
+    const File* file = static_cast<File*>(h.handle);
     nnsdk::watch::before_kernel_write(buffer, size);  // pread en memoria vigilada daría EFAULT
     while (done < size) {
-        ssize_t n = pread(fd, static_cast<char*>(buffer) + done, size - done, offset + done);
+        // An archive with mod files after its end: those come from the overlay, the gap before base is zeros
+        int fd = file->fd;
+        int64_t at = offset + done;
+        size_t want = size - done;
+        if (file->overlay_fd >= 0) {
+            if (at >= file->base) {
+                fd = file->overlay_fd;
+                at -= file->base;
+            } else {
+                want = std::min<size_t>(want, static_cast<size_t>(file->base - at));
+            }
+        }
+        ssize_t n = pread(fd, static_cast<char*>(buffer) + done, want, at);
+        if (n == 0 && file->overlay_fd >= 0 && fd == file->fd) {
+            // past the game's file, before base: padding
+            memset(static_cast<char*>(buffer) + done, 0, want);
+            n = static_cast<ssize_t>(want);
+        }
         if (n < 0 && errno == EINTR) continue;
         if (n < 0) {
             static int logged = 0;
@@ -577,8 +617,13 @@ Result FlushFile(FileHandle h) {
     return ResultSuccess;
 }
 Result GetFileSize(int64_t* out, FileHandle h) {
+    const File* f = static_cast<File*>(h.handle);
+    if (f->overlay_fd >= 0) {
+        *out = f->base + f->overlay_size;
+        return ResultSuccess;
+    }
     struct stat st;
-    if (fstat(static_cast<File*>(h.handle)->fd, &st) != 0) return from_errno();
+    if (fstat(f->fd, &st) != 0) return from_errno();
     *out = st.st_size;
     return ResultSuccess;
 }
@@ -832,6 +877,160 @@ const ModIndex& mod_index() {
 }
 
 }  // namespace
+
+// GOD EATER 3 finds a file in its archives by the hash of its path, and some files (its text tables) are looked up
+// by hash without going through the openers nnsdk_mod_redirect sees, so a mod's resource/pkhash/<hash> file is put
+// into the archive itself: the archive's index (.pkh, opened first) is served as a copy whose entries for those hashes
+// point past the end of its .pk, stored (compressed size 0), and the .pk is read with an overlay there holding the
+// mod files (File::overlay_fd). Both are made in <data>/pkhash/ once for a set of mod files (a signature of their
+// names, sizes and times and of the index), so a start with the same mods only reads them.
+//
+// .pkh: "PKH\0", u32 count, then count entries of 24 bytes (big-endian): u32 hash, u32 0, u64 offset, u32 size,
+// u32 compressed size (0: stored).
+namespace {
+
+struct BuiltArchive {
+    bool done = false;
+    std::string pkh;  // empty: no mod file for this archive
+    std::string overlay;
+    int64_t base = 0, overlay_size = 0;
+};
+
+bool write_file(const std::string& path, const std::string& data) {
+    const std::string tmp = path + ".tmp";
+    FILE* f = fopen(tmp.c_str(), "wb");
+    if (!f) return false;
+    const bool ok = fwrite(data.data(), 1, data.size(), f) == data.size();
+    if (fclose(f) != 0 || !ok) return false;
+    return rename(tmp.c_str(), path.c_str()) == 0;
+}
+
+std::string read_whole(const std::string& path) {
+    std::string data;
+    if (FILE* f = fopen(path.c_str(), "rb")) {
+        char buf[65536];
+        for (size_t n; (n = fread(buf, 1, sizeof buf, f)) > 0;) data.append(buf, n);
+        fclose(f);
+    }
+    return data;
+}
+
+uint32_t be32(const unsigned char* p) { return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3]; }
+void put_be32(unsigned char* p, uint32_t v) {
+    p[0] = v >> 24, p[1] = v >> 16, p[2] = v >> 8, p[3] = v;
+}
+
+BuiltArchive build_archive(const std::string& pkh_host, const std::string& pk_host) {
+    BuiltArchive out;
+    const ModIndex& index = mod_index();
+    if (index.by_hash.empty()) return out;
+    std::string pkh = read_whole(pkh_host);
+    if (pkh.size() < 8 || memcmp(pkh.data(), "PKH", 3) != 0) return out;
+    auto* bytes = reinterpret_cast<unsigned char*>(pkh.data());
+    const uint32_t count = be32(bytes + 4);
+    if (pkh.size() < 8 + size_t(count) * 24) return out;
+    struct Hit {
+        uint32_t entry;
+        std::string file;  // the mod file's host path
+        int64_t size;
+    };
+    std::vector<Hit> hits;
+    std::string signature = pkh_host + " " + std::to_string(pkh.size());
+    for (uint32_t i = 0; i < count; i++) {
+        auto it = index.by_hash.find(be32(bytes + 8 + i * 24));
+        if (it == index.by_hash.end()) continue;
+        // the mod file on disk: the first mod root that has it
+        for (const std::string& root : mod_roots()) {
+            const std::string file = root + "/" + it->second;
+            struct stat st;
+            if (stat(file.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
+            hits.push_back({i, file, st.st_size});
+            signature += "\n" + file + " " + std::to_string(st.st_size) + " " + std::to_string(st.st_mtime);
+            break;
+        }
+    }
+    if (hits.empty()) return out;
+    struct stat pk;
+    if (stat(pk_host.c_str(), &pk) != 0) return out;
+    const int64_t base = (pk.st_size + 15) & ~int64_t(15);
+    signature += "\n" + pk_host + " " + std::to_string(pk.st_size);
+
+    std::string name = pk_host.substr(pk_host.find_last_of('/') + 1);
+    name = name.substr(0, name.rfind('.'));
+    const std::string dir = data_dir() + "/pkhash";
+    mkdir(dir.c_str(), 0775);
+    out.pkh = dir + "/" + name + ".pkh";
+    out.overlay = dir + "/" + name + ".bin";
+    out.base = base;
+    const std::string sig_path = dir + "/" + name + ".sig";
+    struct stat built;
+    if (read_whole(sig_path) == signature && stat(out.pkh.c_str(), &built) == 0 &&
+        stat(out.overlay.c_str(), &built) == 0) {
+        out.overlay_size = built.st_size;
+        printf("[mods] %s: %zu archive entr(y/ies) from mods (made before)\n", name.c_str(), hits.size());
+        return out;
+    }
+    // The overlay: the mod files one after another, each at a multiple of 16
+    const std::string tmp = out.overlay + ".tmp";
+    FILE* f = fopen(tmp.c_str(), "wb");
+    if (!f) return BuiltArchive{true};
+    int64_t at = 0;
+    bool ok = true;
+    for (const Hit& h : hits) {
+        const std::string data = read_whole(h.file);
+        unsigned char* e = bytes + 8 + h.entry * 24;
+        const uint64_t offset = static_cast<uint64_t>(base + at);
+        put_be32(e + 8, static_cast<uint32_t>(offset >> 32));
+        put_be32(e + 12, static_cast<uint32_t>(offset));
+        put_be32(e + 16, static_cast<uint32_t>(data.size()));
+        put_be32(e + 20, 0);  // stored
+        ok = ok && fwrite(data.data(), 1, data.size(), f) == data.size();
+        at += static_cast<int64_t>(data.size());
+        static const char zeros[16] = {};
+        const int64_t pad = (16 - at % 16) % 16;
+        ok = ok && fwrite(zeros, 1, static_cast<size_t>(pad), f) == static_cast<size_t>(pad);
+        at += pad;
+    }
+    ok = fclose(f) == 0 && ok && rename(tmp.c_str(), out.overlay.c_str()) == 0;
+    ok = ok && write_file(out.pkh, pkh) && write_file(sig_path, signature);
+    if (!ok) {
+        printf("[mods] %s: couldn't write the archive's mod files in %s\n", name.c_str(), dir.c_str());
+        return BuiltArchive{true};
+    }
+    out.overlay_size = at;
+    printf("[mods] %s: %zu archive entr(y/ies) from mods (%lld KB added after its end)\n", name.c_str(), hits.size(),
+           static_cast<long long>(at >> 10));
+    return out;
+}
+
+}  // namespace
+
+ArchiveOpen archive_overlay(const std::string& host) {
+    const bool is_pkh = host.size() > 4 && host.compare(host.size() - 4, 4, ".pkh") == 0;
+    const bool is_pk = host.size() > 3 && host.compare(host.size() - 3, 3, ".pk") == 0;
+    if ((!is_pkh && !is_pk) || host.find("/pack/") == std::string::npos) return {};
+    if (mod_index().by_hash.empty()) return {};
+    const std::string pk = is_pkh ? host.substr(0, host.size() - 1) : host;
+    static std::mutex m;
+    static std::map<std::string, BuiltArchive> built;
+    std::lock_guard<std::mutex> lock(m);
+    BuiltArchive& b = built[pk];
+    if (!b.done) {
+        b = build_archive(pk + "h", pk);
+        b.done = true;
+    }
+    if (b.pkh.empty()) return {};
+    ArchiveOpen out;
+    if (is_pkh) {
+        out.host = b.pkh;
+        return out;
+    }
+    out.overlay_fd = open(b.overlay.c_str(), O_RDONLY | O_CLOEXEC);
+    if (out.overlay_fd < 0) return {};
+    out.base = b.base;
+    out.overlay_size = b.overlay_size;
+    return out;
+}
 
 extern "C" __attribute__((visibility("default"))) size_t nnsdk_mod_file_count() {
     return mod_index().files.size() + mod_index().by_hash.size();
