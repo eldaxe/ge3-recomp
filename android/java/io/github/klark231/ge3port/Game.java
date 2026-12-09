@@ -17,7 +17,9 @@ final class Game {
     // The game reads everything under rom:/resource/ (resource/common/…, resource/target/nx/pack/mount/retail/archive…)
     static final String ROMFS_MARKER = "resource";  // relative to the RomFS root
     static final String UPDATE_MARKER = null;  // only present with the update applied (null: not checked)
-    static final String DLC_MARKER = null;  // in the root of each DLC RomFS; ? and * allowed (null: no DLC)
+    // Each GOD EATER 3 DLC is a licence only: its RomFS holds one empty data.bin (01001C700873F001 checked), the content
+    // itself is in the game's RomFS. Mounted as aoc:/ with its index (title id - (APP_ID + 0x1000), aoc.cpp).
+    static final String DLC_MARKER = "data.bin";  // in the root of each DLC RomFS; ? and * allowed (null: no DLC)
     // Files the ExeFS folder must contain besides main and main.npdm (the game's own libraries, loaded as they are):
     // subsdk0 is the movie player (NvMedia).
     static final String[] EXEFS_EXTRA = {"subsdk0"};
