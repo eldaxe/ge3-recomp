@@ -642,7 +642,18 @@ size_t pack_nv12(const FrameLayout& l, const uint8_t* src, size_t src_size, uint
     size_t chroma = size_t(l.stride) * l.slice;           // inicio del plano UV (o U en I420)
     bool planar = is_planar(l.color);
     size_t c_stride = planar ? l.stride / 2 : l.stride, c_rows = (l.slice + 1) / 2;
-    if (chroma + c_stride * c_rows * (planar ? 2 : 1) > src_size) return 0;
+    // What is read must be inside the frame, up to the last byte read and not to the end of the last padded row: an
+    // Exynos decoder's 1920x1088 frame at stride 2048 is 3342208 bytes, its last UV row only as wide as the picture
+    // (asking for whole rows refused it, the game got no frame and stopped at an assert: GOD EATER 3's intro).
+    auto fits = [&](int rows) {
+        const size_t y_end = size_t(l.crop[1] + rows - 1) * l.stride + l.crop[0] + w;
+        const size_t c_row = size_t(l.crop[1] / 2 + rows / 2 - 1);
+        const size_t c_end = planar ? chroma + c_stride * c_rows + c_row * c_stride + l.crop[0] / 2 + w / 2
+                                    : chroma + c_row * c_stride + (l.crop[0] & ~1) + w;
+        return y_end <= src_size && c_end <= src_size;
+    };
+    while (h > 0 && !fits(h)) h -= 2;  // (a frame shorter than said: the rows it has)
+    if (h <= 0) return 0;
     const uint8_t* y = src + size_t(l.crop[1]) * l.stride + l.crop[0];
     for (int r = 0; r < h; r++) memcpy(dst + size_t(r) * w, y + size_t(r) * l.stride, w);
     uint8_t* out = dst + size_t(w) * h;
@@ -978,14 +989,21 @@ Status Decoder::GetOutputBuffer(int index, Buffer* out) {
             const auto* dst = static_cast<const uint8_t*>(out->Base());
             uint64_t ys = 0, yd = 0, k = 0;
             for (size_t i = 0; i < size_t(layout.stride) * layout.height && i < size_t(info.size); i += 4093, k++)
-                ys += src[i], yd += dst[std::min(i, n - 1)];
+                ys += src[i], yd += n ? dst[std::min(i, n - 1)] : 0;
             printf("[movie] frame recolocado en NV12 compacto: %zu de %zu bytes (el juego da %zu en %p) t=%lld, Y medio "
                    "decoder %llu juego %llu\n", n, static_cast<size_t>(info.size), out->Capacity(), out->Base(),
                    static_cast<long long>(info.presentationTimeUs), static_cast<unsigned long long>(k ? ys / k : 0),
                    static_cast<unsigned long long>(k ? yd / k : 0));
         }
-        out->SetRange(0, static_cast<int>(n));
-        return n ? kOk : kError;
+        if (n) {
+            out->SetRange(0, static_cast<int>(n));
+            return kOk;
+        }
+        // (nothing packed: the frame as it came rather than none, which the game stops on)
+        static int failed = 0;
+        if (nvn::first_times(failed, 4))
+            printf("[movie] frame sin recolocar (%dx%d, stride %d, corte %d, %d bytes): se copia tal cual\n", layout.width,
+                   layout.height, layout.stride, layout.slice, info.size);
     }
     size_t n = std::min(out->Capacity(), static_cast<size_t>(info.size));
     memcpy(out->Base(), data + info.offset, n);

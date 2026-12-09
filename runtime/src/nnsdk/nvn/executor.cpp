@@ -1925,9 +1925,12 @@ private:
     // GOD EATER 3 handheld, screen not 16:9: how much wider the copy to the window is drawn (1.0 otherwise). Its buffer
     // is as wide as the screen (1080 lines: 2520 at 21:9) where the window is 1920, so the copy is first widened by
     // that (the buffer lands 1:1). With the HUD stretched (the default), the game's picture in it is its own 1280x720
-    // and is stretched on to W x 720 (1680 at 21:9): by W / 1280 more, viewport and scissor alike.
+    // and is stretched on to W x 720 (1680 at 21:9): by W / 1280 more. The game's scissor for the copy is already in the
+    // window's units (its screen x 1920 / the buffer's width: 975 for 1280 of 2520), so it takes the viewport's factor
+    // too: 1280 with the wide HUD, 1680 with the stretched one (a 1280 there cut the picture at 3/4 of the crop).
     struct Ge3Wide {
         float viewport = 1.0f, scissor = 1.0f;
+        float tall = 1.0f;  // the same for the height (a buffer of fewer lines than 1080: the fit-width test)
     };
     static Ge3Wide ge3_window_wide() {
         static const Ge3Wide wide = [] {
@@ -1938,13 +1941,18 @@ private:
             // (the screen's widths as loader/ge3_display.cpp sets them: 1080 and 720 lines, in steps of 8)
             const int w1080 = std::clamp(static_cast<int>(std::lround(1080 * shape / 8)) * 8, 640, 3840);
             const int w720 = std::clamp(static_cast<int>(std::lround(720 * shape / 8)) * 8, 640, 1920);
-            const float buffer = static_cast<float>(w1080 / 1920.0);
-            if (ge3_hud_wide()) {
-                w.viewport = w.scissor = buffer;
-            } else {
-                w.scissor = static_cast<float>(w720 / 1280.0);
-                w.viewport = buffer * w.scissor;
+            // (the buffer's size as the loader left it: NIER_GE3_BUFFER "w h"; 1920 wide when only the scene is wide,
+            // 1920 x fewer lines in the fit-width test)
+            int buffer_w = w1080, buffer_h = 1080;
+            if (const char* e = getenv("NIER_GE3_BUFFER")) {
+                int bw = 0, bh = 0;
+                if (sscanf(e, "%d %d", &bw, &bh) >= 1 && bw >= 640 && bw <= 3840) buffer_w = bw;
+                if (bh >= 360 && bh <= 2160) buffer_h = bh;
             }
+            const float buffer = static_cast<float>(buffer_w / 1920.0);
+            w.viewport = ge3_hud_wide() ? buffer : buffer * static_cast<float>(w720 / 1280.0);
+            w.scissor = w.viewport;
+            w.tall = static_cast<float>(buffer_h / 1080.0);
             return w;
         }();
         return nnsdk::tv_mode() ? Ge3Wide{} : wide;
@@ -6215,6 +6223,25 @@ void Executor::yield_executor_lock() {
     g_mutex.lock();
 }
 
+// Qualcomm's own Vulkan driver (Adreno, not Turnip) with a render pass whose renderArea is less than the framebuffer:
+// GOD EATER 3's half-size effects layer (800x450, drawn at 480x270 for a 540p scene) kept stale opaque black in its
+// right third, laid over the scene as a black block on the right of the picture. Turnip and the other GPUs are fine,
+// and with the whole framebuffer as the area (sin_area) it was fine there too. So on that driver the area is always
+// whole; <data>/con_area (ge3.ini) turns the cut area back on to test a newer driver.
+static bool area_cut_broken() {
+    static const bool broken = [] {
+        VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        p2.pNext = &driver;
+        if (vkGetPhysicalDeviceProperties2) vkGetPhysicalDeviceProperties2(vk()->gpu, &p2);
+        const bool qcom = driver.driverID == VK_DRIVER_ID_QUALCOMM_PROPRIETARY;
+        NVN_LOG("render passes: %s\n", qcom ? "Qualcomm's driver: the whole framebuffer as the render area"
+                                             : "render area cut to what the pass draws");
+        return qcom;
+    }();
+    return broken;
+}
+
 void Executor::read_flags() {
     if (submit_index_ % 64 == 1) {  // DEPURACIÓN: sin_profundidad_vs, de vez en cuando
         no_depth_vs_.clear();
@@ -6234,7 +6261,7 @@ void Executor::read_flags() {
     opt_.solo_escritos = !NVN_FLAG("sin_solo_escritos");
     opt_.aspecto_escrito = !NVN_FLAG("sin_aspecto_escrito");
     opt_.store_ops = !NVN_FLAG("sin_store_ops");
-    opt_.area = !NVN_FLAG("sin_area");
+    opt_.area = !NVN_FLAG("sin_area") && (!area_cut_broken() || NVN_FLAG("con_area"));
     opt_.ubwc = !NVN_FLAG("sin_ubwc");  // solo para las imágenes que se creen a partir de ahora
     opt_.sombra_adjuntos = !NVN_FLAG("sin_sombra_adjuntos");
     opt_.corte_imagen_adjunto = !NVN_FLAG("sin_corte_imagen_adjunto");
@@ -9330,7 +9357,7 @@ bool Executor::ensure_render_pass(bool full_area) {
     VkRect2D area = full;
     // (GOD EATER 3's copy to the window with a wider screen, see ge3_window_wide: its draws are widened later, so the
     // pass keeps the whole window rather than the game's 1280x720)
-    const bool ge3_window = ge3_window_wide().viewport != 1.0f && rt.count > 0 && rt.colors[0] &&
+    const bool ge3_window = (ge3_window_wide().viewport != 1.0f || ge3_window_wide().tall != 1.0f) && rt.count > 0 && rt.colors[0] &&
                             (rt.colors[0]->desc.flags & kTextureFlagDisplay);
     if (scan && opt_.area && !full_area && !load_clear && !scan->cleared && scan->drawn && !ge3_window) {
         // La mirada adelante va en píxeles del juego: a los de la imagen (sombras_2x).
@@ -15080,12 +15107,19 @@ void Executor::draw(const cmd::Draw& in) {
     // buffer and window are both 1920x1080. With the wider buffer that copy squeezed the picture into 1280x720 and the
     // crop's other 400 columns stayed black ([res probe] trace of frame 1711). The copy's viewport and scissor are
     // widened by screen / 1920, so the buffer lands 1:1 and the picture fills the W x 720 the window's crop shows.
-    if (const Ge3Wide wide = ge3_window_wide(); wide.viewport != 1.0f && st_.rt.count > 0 && st_.rt.colors[0] &&
+    if (const Ge3Wide wide = ge3_window_wide(); (wide.viewport != 1.0f || wide.tall != 1.0f) && st_.rt.count > 0 && st_.rt.colors[0] &&
                                               (st_.rt.colors[0]->desc.flags & kTextureFlagDisplay) &&
                                               st_.rt.colors[0]->desc.width == 1920 && st_.rt.colors[0]->desc.height == 1080 &&
                                               st_.viewport.x == 0.0f && st_.viewport.width == 1920.0f &&
                                               st_.viewport.height == 1080.0f) {
         ds.viewport.width *= wide.viewport;
+        if (wide.tall != 1.0f) {  // (flipped above: y is the bottom, the height negative)
+            ds.viewport.y *= wide.tall;
+            ds.viewport.height *= wide.tall;
+            const auto h = static_cast<int64_t>(std::lround(ds.scissor.extent.height * static_cast<double>(wide.tall)));
+            ds.scissor.extent.height =
+                static_cast<uint32_t>(std::clamp<int64_t>(h, 1, int64_t{rp_extent_.height} - ds.scissor.offset.y));
+        }
         const auto w = static_cast<int64_t>(std::lround(ds.scissor.extent.width * static_cast<double>(wide.scissor)));
         ds.scissor.extent.width = static_cast<uint32_t>(std::clamp<int64_t>(w, 1, int64_t{rp_extent_.width} - ds.scissor.offset.x));
         static bool told = false;
