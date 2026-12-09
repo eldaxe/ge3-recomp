@@ -35,7 +35,19 @@ English text, `resource/common/database/text/us/`) go in through **Settings → 
 game takes those files over the ones in its archives. Set Game language to the one the mod replaces (English for
 `text/us/`).
 
-A file whose path isn't known can replace an archive entry by its hash: `resource/pkhash/<8 hex digits>[.ext]` in a mod
+### Simplified Chinese
+
+The game has no Simplified Chinese. `tools/ge3_simplified.py` makes a mod of it from the game's own Traditional
+Chinese text (converted with OpenCC) and adds the Simplified characters its Traditional Chinese fonts lack, drawn from
+Simplified Chinese fonts you give it (`--font`, matched by weight: the DFYuan GB fonts match the game's DFYuan B5
+ones) or from Noto Sans SC (`--fallback`, or the phone's own). In Termux:
+
+    pip install opencc-python-reimplemented fonttools
+    python ge3_simplified.py "<romfs folder>" GE3_SimplifiedChinese.zip --font <W3> --font <W5> --font <W7> --fallback NotoSansSC-Regular.otf
+
+Import the zip in Settings → Mods and set Game language to Traditional Chinese.
+
+: `resource/pkhash/<8 hex digits>[.ext]` in a mod
 takes the place of the entry with that key in the `.pkh` index (CRC-32/BZIP2 of the path the game asks for). The port
 puts those files into the archive itself (a copy of its index pointing past the end of the `.pk`, read from
 `<data>/pkhash/`), since the game looks some files up by hash alone.
