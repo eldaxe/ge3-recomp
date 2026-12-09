@@ -1029,14 +1029,15 @@ public:
         // ejecutor lo retira cuando la GPU termina el último envío que pudo leerlo.
         VkDeviceMemory direct_memory = VK_NULL_HANDLE;
         uint64_t direct_base = 0;  // principio de lo importado (la dirección del juego alineada a página)
-        // <datos>/vigilar_vertices: revisiones seguidas sin cambios; pasadas kWatchAfter (y de más de kWatchMin), sus
-        // páginas se vigilan (nnsdk/watch.h) y la revisión de cada envío es mirar si alguna se escribió, sin huella.
+        // Vigilancia de la entrada (encendida por defecto; sin_vigilar_vertices la apaga): revisiones seguidas sin
+        // cambios; pasadas kWatchAfter (y de más de kWatchMin), sus páginas se vigilan (nnsdk/watch.h) y la revisión
+        // de cada envío es mirar si alguna se escribió, sin huella.
         uint8_t stable = 0;
         bool watched = false;
         std::vector<uint64_t> watch_keys;
         uint64_t hashed = 0;  // huella_vertices_cada_4: el envío de la última huella calculada
     };
-    // Vigilancia (en vivo, con vigilar_vertices; apagada por defecto): las mallas estáticas se revisaban con su huella en
+    // Vigilancia (en vivo; encendida por defecto, sin_vigilar_vertices la apaga): las mallas estáticas se revisaban con su huella en
     // cada frame (los streams enteros de los multi-draw: ~750 rangos y 4 MB muestreados por frame en Kamura); vigiladas,
     // la revisión es recorrer sus claves de página. Solo lo grande (lo pequeño se mira entero y barato) y lo que ya se vio
     // igual dos veces (lo dinámico nunca llega: cada escritura de la CPU sería un SIGSEGV y un mprotect).
@@ -3605,17 +3606,17 @@ private:
         VkDeviceMemory direct_memory = VK_NULL_HANDLE;
         uint64_t direct_base = 0;
         bool merged = false;  // hecho por merge_overlays (une rangos: que la CPU lo tire es lo que la unión puede empeorar)
-        // <datos>/vigilar_overlays: sus páginas vigiladas (nnsdk/watch.h); overlay_unchanged mira si alguna se escribió
-        // antes de pasar a la huella.
+        // Sus páginas vigiladas (nnsdk/watch.h), con la vigilancia de overlays puesta; overlay_unchanged mira si
+        // alguna se escribió antes de pasar a la huella.
         bool watched = false;
         std::vector<uint64_t> watch_keys;
     };
-    // Vigilancia de overlays (en vivo, con vigilar_overlays; apagada por defecto): cada overlay que se usa en un frame se
+    // Vigilancia de overlays (en vivo; encendida por defecto, sin_vigilar_overlays la apaga): cada overlay que se usa en un frame se
     // revisaba con la huella de su rango entero (los que escriben los compute miden megas). Vigilado, sin páginas escritas
     // por la CPU desde la última revisión, sigue igual sin huella; con alguna, la huella decide como antes. Solo los de más
     // de kOverlayWatchMin (los pequeños comparten página con lo que la CPU escribe en cada frame: saltaría cada vez).
     static constexpr uint64_t kOverlayWatchMin = 64 * 1024;
-    bool watch_overlays_ = false;  // interruptor vigilar_overlays (read_flags)
+    bool watch_overlays_ = true;  // interruptor sin_vigilar_overlays (read_flags)
     std::vector<std::pair<size_t, size_t>> overlay_watch_runs_;
     // kWrittenByCopy: lo llenó una copia en la GPU desde otro overlay (copy_from_overlay): tampoco está en la memoria del
     // juego. Solo para uniones y compactaciones (la devolución sigue con `written`, como antes).
@@ -6497,14 +6498,14 @@ void Executor::read_flags() {
     skip_set1_ = !NVN_FLAG("sin_saltar_set1");
     memo_layout_ = !NVN_FLAG("sin_memo_layout");
     front_layouts_ = !NVN_FLAG("sin_tabla_layouts");
-    buffer_cache_.watch = NVN_FLAG("vigilar_vertices");
+    buffer_cache_.watch = !NVN_FLAG("sin_vigilar_vertices");
     buffer_cache_.front = !NVN_FLAG("sin_frente_vertices");
     buffer_cache_.set_flat(!NVN_FLAG("sin_indice_vertices"));
     buffer_cache_.prefetch = !NVN_FLAG("sin_adelanto_vertices");
     buffer_cache_.dmi = NVN_FLAG("dmi") && dmi_available();
     dmi_on_ = buffer_cache_.dmi;
     overlay_bits_on_ = !NVN_FLAG("sin_bits_overlays");
-    watch_overlays_ = NVN_FLAG("vigilar_overlays");
+    watch_overlays_ = !NVN_FLAG("sin_vigilar_overlays");
     memo_pipeline_ = !NVN_FLAG("sin_memo_pipeline");
     front_pipelines_ = !NVN_FLAG("sin_tabla_pipelines");
     fast_bindless_ = !NVN_FLAG("sin_bindless_rapido");
