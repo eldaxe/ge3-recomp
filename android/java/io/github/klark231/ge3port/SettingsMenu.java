@@ -429,16 +429,21 @@ final class SettingsMenu {
                 TV_MODE, false);
 
         header(tr("Screen", "屏幕"));
-        exclusiveRestart(tr("Aspect ratio (experimental)", "宽高比（实验）"),
-                tr("21:9, 16:10 and 4:3 change the shape the game draws at, the way the PC game's ultrawide fix does it: 21:9 on a "
-                        + "long phone shows more of the world at the sides (experimental: if the picture looks wrong, set 16:9 "
-                        + "back and send the report). Stretch to screen keeps the game's 16:9 picture and stretches it over the "
-                        + "whole screen, as Eden does. The game restarts to apply it (asked first).",
-                        "21:9、16:10 与 4:3 改变游戏绘制的比例，做法与 PC 版超宽屏补丁相同：长屏手机选 21:9 时两侧可看到更多场景（实验功能：若画面异常，请改回 16:9 并发送报告）。"
-                                + "铺满屏幕则保持游戏的 16:9 画面并拉伸至整个屏幕，与 Eden 相同。需要重启游戏生效（会先询问）。"),
-                new String[] {tr("Default (16:9)", "默认（16:9）"), tr("Force 4:3", "强制 4:3"), tr("Force 21:9", "强制 21:9"),
-                        tr("Force 16:10", "强制 16:10"), tr("Stretch to screen", "铺满屏幕")},
-                new String[] {null, "aspect_4_3", "aspect_21_9", "aspect_16_10", "aspect_stretch"});
+        // Aspect ratio: the game's 16:9, or Eden's stretch of it (live: the runtime stretches the finished picture over
+        // the screen, executor.cpp). 21:9, 16:10 and 4:3 (the game drawn at that shape) are off: since the flicker fix
+        // the game lit them in 3x2 tiles, and its HUD is drawn too big there (loader/ge3_display.cpp chosen_shape).
+        // Choosing either clears an aspect_4_3 / _21_9 / _16_10 left by an older build.
+        choice(tr("Aspect ratio", "宽高比"),
+                tr("Default keeps the game's 16:9 picture with black bars on a long phone. Stretch to screen stretches "
+                        + "that picture over the whole screen, as Eden does.",
+                        "默认保持游戏的 16:9 画面，长屏手机两侧留黑边。铺满屏幕则把画面拉伸至整个屏幕，与 Eden 相同。"),
+                new String[] {tr("Default (16:9)", "默认（16:9）"), tr("Stretch to screen", "铺满屏幕")},
+                () -> has("aspect_stretch") ? 1 : 0, v -> {
+                    put("aspect_stretch", v == 1);
+                    put("aspect_4_3", false);
+                    put("aspect_21_9", false);
+                    put("aspect_16_10", false);
+                });
         // HUD at 21:9, 16:10 and 4:3: Stretched for now (the game's 1280x720 HUD stretched to the shape). The Wide choice
         // (ge3_hud_wide: the game's own layout at the screen's shape, drawn 1.31x too big at 21:9) comes back once its
         // scale is found; its runtime side stays (loader/ge3_display.cpp handheld(), executor.cpp ge3_window_wide).

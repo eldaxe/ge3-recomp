@@ -381,30 +381,37 @@ void ge3_crop(int& w, int& h) {
 
 // Handheld: the screen as wide as the shape at 720 lines (in steps of 8, no wider than the 1920 window), the scene at the
 // chosen lines (the game's own: 640) times the dynamic step, no bigger than the targets
-void ge3_handheld(int chosen, float rate) {
+// The handheld record: the screen (1280x720, or W x 720 with the wide HUD) and the game's own scene, 640 lines as wide
+// as the shape (1137 at 16:9), which it keeps. A chosen 3D resolution isn't the record's: the game sizes its passes and
+// the scene's copy to the screen from that first scene times its scene scale, so the size goes there (the record
+// changing too made the copy read another size than the passes drew: the scene repeated in tiles). Returns that
+// scale: the chosen lines (the game's 640 without one) times the dynamic step, over 640, no bigger than the targets.
+float ge3_handheld(int chosen, float rate) {
     const int screen_w = std::clamp(static_cast<int>(std::lround(720 * ge3_shape() / 8)) * 8, 640, 1920);
-    int lines = static_cast<int>(std::lround((chosen > 0 ? chosen : 640) * rate));
-    lines = std::clamp(lines, 120, ge3_target_lines());
     // (rounded down, as the game's own 1137 for 640 lines of 1280x720)
-    int width = static_cast<int>(lines * static_cast<double>(screen_w) / 720.0);
-    if (width > ge3_target_width()) {
-        width = ge3_target_width();
-        lines = static_cast<int>(width * 720.0 / screen_w);
-    }
-    const float share = static_cast<float>(lines) / 720.0f;
+    const int base_w = std::min(static_cast<int>(640 * static_cast<double>(screen_w) / 720.0), ge3_target_width());
+    const int lines = static_cast<int>(std::lround((chosen > 0 ? chosen : 640) * rate));
+    float scale = std::max(static_cast<float>(lines) / 640.0f, 0.15f);
+    scale = std::min({scale, static_cast<float>(ge3_target_lines()) / 640.0f,
+                      static_cast<float>(ge3_target_width()) / static_cast<float>(base_w)});
+    const float share = 640.0f / 720.0f;
     uint32_t share_bits;
     memcpy(&share_bits, &share, 4);
     // (Stretched HUD: the game's screen stays 1280x720 and only the scene is as wide as the shape; ge3_hud_wide)
     const uint64_t screen = static_cast<uint64_t>(ge3_hud_wide() ? screen_w : 1280) | 720ull << 32;
-    const uint64_t scene = static_cast<uint64_t>(width) | static_cast<uint64_t>(lines) << 32;
+    const uint64_t scene = static_cast<uint64_t>(base_w) | 640ull << 32;
     const uint64_t floats = 0x3F800000ull | static_cast<uint64_t>(share_bits) << 32;
-    if (nnsdk_ge3_handheld[1] != scene || nnsdk_ge3_handheld[0] != screen) {
-        static int logged = 0;
-        if (logged++ < 60) NVN_LOG("[resolution] handheld: the scene at %dx%d, the picture %dx720\n", width, lines, screen_w);
-    }
+    static float logged_scale = -1;
+    static int logged = 0;
+    if ((nnsdk_ge3_handheld[1] != scene || nnsdk_ge3_handheld[0] != screen || scale != logged_scale) && logged++ < 60)
+        NVN_LOG("[resolution] handheld: the scene at %dx%d (x%.3f of the game's %dx640), the picture %dx720\n",
+                static_cast<int>(base_w * scale), static_cast<int>(640 * scale), scale, base_w,
+                static_cast<int>(screen & 0xFFFFFFFF));
+    logged_scale = scale;
     nnsdk_ge3_handheld[0] = screen;
     nnsdk_ge3_handheld[1] = scene;
     nnsdk_ge3_handheld[2] = floats;
+    return scale;
 }
 
 void ge3_scene(SceneResolution& s, int64_t period_ns) {
@@ -413,7 +420,7 @@ void ge3_scene(SceneResolution& s, int64_t period_ns) {
     if (object < 0x10000 || (object & 7)) return;
     auto* scale = reinterpret_cast<volatile float*>(object + kGe3SceneScale);
     const float now_w = scale[0], now_h = scale[1];
-    if (!(now_w > 0.05f && now_w <= 1.0f && now_h > 0.05f && now_h <= 1.0f)) return;  // not what we know
+    if (!(now_w > 0.05f && now_w <= 4.0f && now_h > 0.05f && now_h <= 4.0f)) return;  // not what we know
     const int target = ge3_target_lines(), chosen = ge3_chosen_lines();
     const float rate = regulate(s, period_ns);
     // The scale is the game's own as long as nothing asks for another: it was forced to 1.0 (every half second since
@@ -429,9 +436,33 @@ void ge3_scene(SceneResolution& s, int64_t period_ns) {
         NVN_LOG("[resolution] the game set its scene scale to %.3f x %.3f (ours %.3f)\n", now_w, now_h, ours);
     }
     if (!nnsdk::tv_mode()) {
-        ge3_handheld(chosen, rate);
-        if (ours >= 0) {
-            scale[0] = 1.0f, scale[1] = 1.0f;
+        // Handheld: the game's passes size the scene from its first handheld record (640 lines, as wide as the shape)
+        // times this scale, 1.0 in the game. A chosen 3D resolution (or our dynamic resolution) is that scale; the
+        // record keeps the game's own scene (see ge3_handheld). With everything at the game's own it's left alone.
+        float want_scale = ge3_handheld(chosen, rate);
+        // 21:9 by the screen's width (a screen of fewer than 1080 lines, 1920x824: loader/ge3_display.cpp): at a scale of
+        // exactly 1.0 the game lights the scene as if its targets were the 16:9 ones (the lit picture in 3x2 tiles,
+        // the depth whole), at any other it scales them right (240p was fine). So there the scale is always ours, and
+        // its 1.0 is a hair under.
+        static const bool fit_width = [] {
+            int w = 0, h = 0;
+            const char* e = getenv("NIER_GE3_BUFFER");
+            return e && sscanf(e, "%d %d", &w, &h) == 2 && h > 0 && h < 1080;
+        }();
+        if (fit_width && want_scale >= 1.0f) want_scale = 0.9995f;
+        const bool needed = chosen > 0 || rate != 1.0f || fit_width;
+        static float game_seen = -1.0f;
+        static int game_seen_logged = 0;
+        if (ours < 0 && now_w != game_seen) {
+            game_seen = now_w;
+            if (game_seen_logged++ < 30)
+                NVN_LOG("[resolution] handheld: the game's own scene scale %.3f x %.3f\n", now_w, now_h);
+        }
+        if (needed) {
+            if (now_w != want_scale || now_h != want_scale) scale[0] = want_scale, scale[1] = want_scale;
+            ours = want_scale;
+        } else if (ours >= 0) {
+            scale[0] = 1.0f, scale[1] = 1.0f;  // (the game's own again)
             ours = -1.0f;
         }
         return;

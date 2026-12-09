@@ -59,6 +59,11 @@ constexpr Choice kChoices[] = {
 // The pairs, as offsets from kScreen
 
 double chosen_shape() {
+    // 21:9, 16:10 and 4:3 (the game drawn at that shape) are off: with the scene scale left at the game's own 1.0 (the
+    // flicker fix) the game lights the wide scene as if its targets were the 16:9 ones, the picture in 3x2 tiles, and
+    // its HUD is drawn too big. Stretch to screen (Eden's way, executor.cpp) is what the settings offer instead; an
+    // aspect_* line left in ge3.ini by an older build is ignored. ge3_wide_shapes_dev turns them back on, for testing.
+    if (!nnsdk::ini::on("ge3_wide_shapes_dev")) return 0;
     if (nnsdk::ini::on("aspect_4_3")) return 4.0 / 3.0;
     if (nnsdk::ini::on("aspect_16_10")) return 16.0 / 10.0;
     if (nnsdk::ini::on("aspect_21_9")) return 21.0 / 9.0;
