@@ -35,6 +35,11 @@ English text, `resource/common/database/text/us/`) go in through **Settings → 
 game takes those files over the ones in its archives. Set Game language to the one the mod replaces (English for
 `text/us/`).
 
+Text mods made for the PC version (`resource/common/database/text/us/*_us.u16`, such as the Indonesian packs) name
+files the Switch game doesn't ask for: `tools/ge3_textmod.py` matches each of their tables to the Switch game's table
+of that language by TextId and makes a mod of those (`python ge3_textmod.py "<romfs folder>" <mod.zip>`, then import
+the `_Switch.zip` it writes).
+
 ### Simplified Chinese
 
 The game has no Simplified Chinese. `tools/ge3_simplified.py` makes a mod of it from the game's own Traditional
