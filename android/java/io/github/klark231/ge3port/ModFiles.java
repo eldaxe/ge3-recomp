@@ -110,6 +110,19 @@ final class ModFiles {
         }
     }
 
+    // The romfs folder: rutas.txt's romfs= line (the start screen writes it), else <data>/romfs
+    static File romfs(File data) {
+        try {
+            for (String line : Files.readAllLines(new File(data, "rutas.txt").toPath(), StandardCharsets.UTF_8)) {
+                String l = line.trim();
+                if (l.startsWith("romfs=")) return new File(l.substring(6).trim());
+            }
+        } catch (IOException ignored) {
+            // (no rutas.txt: the default place)
+        }
+        return new File(data, "romfs");
+    }
+
     // The exefs folder: rutas.txt's exefs= line (the start screen writes it), else <data>/exefs
     private static File exefs(File data) {
         try {
@@ -258,6 +271,9 @@ final class ModFiles {
                         ? "only PC textures and models in it (resource/target/win/), which the Switch game can't read yet"
                         : "nothing for the game in it (no romfs/, resource/ or cheats/ folder)");
             ArcPort.Result ported = ArcPort.portTree(new File(work, "romfs"));
+            // PC text tables (text/us/*_us.u16...): put on the Switch game's tables, which are in its archives
+            TextPort.Result text = TextPort.port(new File(work, "romfs"),
+                    new File(romfs(data), "resource/target/nx/pack/mount/retail"));
             File dest = freeDir(data, folderName(filename, "Mod"));
             if (!work.renameTo(dest)) throw new IOException("can't make " + dest.getName());
             work = null;
@@ -273,6 +289,13 @@ final class ModFiles {
                 m.append(")");
             } else if (in.pc) {
                 m.append(" (a PC mod, put on the Switch game's paths)");
+            }
+            if (text.changed()) {
+                String lang = text.language.equals("en") ? "English" : text.language.equals("zh") ? "Traditional Chinese"
+                        : text.language;
+                m.append(". Text: ").append(text.tables).append(" PC table(s) put on the Switch game's (")
+                        .append(text.rows).append(" lines); set Game language to ").append(lang);
+                if (text.unmatched > 0) m.append(" (").append(text.unmatched).append(" table(s) with no match)");
             }
             if (in.pcOnly > 0)
                 m.append(". Left out: ").append(in.pcOnly).append(" PC texture/model file(s) (resource/target/win/), "

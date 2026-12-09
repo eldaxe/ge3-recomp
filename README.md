@@ -36,9 +36,9 @@ game takes those files over the ones in its archives. Set Game language to the o
 `text/us/`).
 
 Text mods made for the PC version (`resource/common/database/text/us/*_us.u16`, such as the Indonesian packs) name
-files the Switch game doesn't ask for: `tools/ge3_textmod.py` matches each of their tables to the Switch game's table
-of that language by TextId and makes a mod of those (`python ge3_textmod.py "<romfs folder>" <mod.zip>`, then import
-the `_Switch.zip` it writes).
+files the Switch game doesn't ask for. Importing one converts it: each of its tables is matched to the Switch game's
+table of that language by TextId and written into the game's archives (the import message says how many, and which
+Game language to set). `tools/ge3_textmod.py` does the same on a PC or in Termux, to share a converted zip.
 
 ### Simplified Chinese
 
