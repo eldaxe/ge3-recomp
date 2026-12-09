@@ -64,6 +64,8 @@ void dmi_init(VkDevice device, const VkPhysicalDeviceMemoryProperties& memory) {
 
 bool dmi_available() { return g_ready; }
 
+uint32_t dmi_memory_type() { return g_type; }
+
 bool dmi_import(void* host_ptr, VkDeviceSize size, VkDeviceMemory* out) {
     if (!g_ready || !host_ptr || !size) return false;
     std::lock_guard lock(g_mutex);

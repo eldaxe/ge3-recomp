@@ -40,6 +40,7 @@
 #include <unordered_map>
 
 #include "nnsdk/nvn/commands.h"
+#include "nnsdk/nvn/dmi.h"
 #include "nnsdk/nvn/res_probe.h"
 #include "nnsdk/os.h"
 #include "nnsdk/watch.h"
@@ -1021,6 +1022,13 @@ public:
         uint64_t hash = 0, checked = 0;
         uint32_t changes = 0, min_index = 0, max_index = 0;  // índices: el menor y el mayor (sin el de reinicio)
         bool dynamic = false;
+        // DMI (<datos>/dmi, dmi.cpp): la entrada se sirve de un VkBuffer enlazado a la memoria del juego
+        // importada, sin copia a la arena: buffer/offset ya apuntan a él (offset desde direct_base) y
+        // direct_memory es la reserva importada que lo sostiene (VK_NULL_HANDLE: entrada normal de la
+        // arena). Al olvidarse la entrada, el par (buffer, direct_memory) va a dropped_direct y el
+        // ejecutor lo retira cuando la GPU termina el último envío que pudo leerlo.
+        VkDeviceMemory direct_memory = VK_NULL_HANDLE;
+        uint64_t direct_base = 0;  // principio de lo importado (la dirección del juego alineada a página)
         // <datos>/vigilar_vertices: revisiones seguidas sin cambios; pasadas kWatchAfter (y de más de kWatchMin), sus
         // páginas se vigilan (nnsdk/watch.h) y la revisión de cada envío es mirar si alguna se escribió, sin huella.
         uint8_t stable = 0;
@@ -1035,6 +1043,14 @@ public:
     static constexpr size_t kWatchMin = 16 * 1024;
     static constexpr uint8_t kWatchAfter = 2;
     bool watch = false;
+    // DMI (<datos>/dmi, en vivo): get() intenta servir los rangos importando la memoria del juego
+    // (dmi.cpp) en vez de copiarlos a la arena. Lo pone el ejecutor: el interruptor y dmi_available().
+    bool dmi = false;
+    // Pares (VkBuffer, VkDeviceMemory) de entradas importadas ya olvidadas: el ejecutor los pasa a sus
+    // retirados (retire_direct_drops) y se destruyen cuando la GPU termina el último envío que pudo
+    // leerlos, como las texturas y los samplers retirados.
+    std::vector<std::pair<VkBuffer, VkDeviceMemory>> dropped_direct;
+    size_t direct_count_ = 0;  // entradas importadas vivas (el atajo de drop_all_direct)
     // RAM: el Adreno no tiene memoria propia. Tiene que caber lo que se dibuja en un frame: con 128 MB, en la
     // fábrica se vaciaba decenas de veces por frame (todo se volvía a copiar: 1 fps).
     static constexpr VkDeviceSize kArenaLimit = 384ull << 20;  // sin generaciones
@@ -1108,8 +1124,22 @@ public:
         e.stable = 0;
         e.watched = false;  // cambió: sin vigilar hasta que vuelva a verse igual
         if (e.buffer && ++e.changes >= kDynamicAfter) {
+            drop_direct(e);  // si era importada, su par se retira (la GPU aún puede estar leyéndolo)
             e.dynamic = true;
             return nullptr;
+        }
+        if (e.direct_memory) {
+            // Importada y cambió: la GPU ya lee lo nuevo de la memoria del juego, no hay copia que
+            // rehacer; solo se anota la huella nueva (el cambio ya contó hacia dinámica, arriba).
+            e.hash = h;
+            return &e;
+        }
+        if (!e.buffer && index_type != 0 && try_direct(e, address, size)) {
+            // Servida importando, sin copiar. Los índices de 8 bits no: al copiar se amplían a 16, y
+            // eso no se puede importar. El menor y el mayor se calculan igual, de la memoria del juego.
+            e.hash = h;
+            if (index_type >= 0) index_range(src, size, index_type, &e.min_index, &e.max_index);
+            return &e;
         }
         const size_t out = index_type == 0 ? size * 2 : size;
         // Sin sitio (hasta el siguiente vaciado copia cada draw): la copia vieja ya no vale para este envío.
@@ -1130,6 +1160,63 @@ public:
         e.offset = a.offset;
         e.hash = h;
         return &e;
+    }
+    // DMI: la entrada deja de ser importada; su par va a dropped_direct (no se destruye aquí: un envío
+    // en vuelo aún puede tenerlo enlazado; lo destruye el ejecutor al retirarlo).
+    void drop_direct(Entry& e) {
+        if (!e.direct_memory) return;
+        dropped_direct.emplace_back(e.buffer, e.direct_memory);
+        e.buffer = VK_NULL_HANDLE;
+        e.direct_memory = VK_NULL_HANDLE;
+        e.direct_base = 0;
+        direct_count_--;
+    }
+    // DMI: antes de olvidar todas las entradas (generación nueva, vaciado, cambio de índice).
+    void drop_all_direct() {
+        if (!direct_count_) return;  // sin importadas vivas no hay nada que dejar
+        if (flat_) {
+            for (uint32_t k = 0; k < count_; k++) drop_direct(node(k).e);
+        } else {
+            for (auto& kv : entries_) drop_direct(kv.second);
+        }
+    }
+    // DMI: intenta servir [address, address+size) importando sus páginas (la dirección y el tamaño se
+    // alinean a página: lo importado cubre también los bordes de esas páginas, que son del juego) en
+    // vez de copiarlo a la arena. Deja e.buffer/e.offset apuntando al VkBuffer importado, con los
+    // mismos usos que un trozo de la arena para que quien lo enlaza no note la diferencia. false: como
+    // si nada, get() copia como siempre (p. ej. si el tipo de memoria de la importación no vale para
+    // este buffer, o si el driver no consumió la importación).
+    bool try_direct(Entry& e, uint64_t address, size_t size) {
+        if (!dmi || !dmi_available()) return false;
+        static const uint64_t kPage = static_cast<uint64_t>(sysconf(_SC_PAGESIZE));
+        const uint64_t base = address & ~(kPage - 1);
+        const uint64_t end = (address + size + kPage - 1) & ~(kPage - 1);
+        VkContext* c = vk();
+        VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bi.size = end - base;
+        bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                   VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                   VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                   VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
+                   VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT;
+        VkBuffer buffer = VK_NULL_HANDLE;
+        if (vkCreateBuffer(c->device, &bi, nullptr, &buffer) != VK_SUCCESS) return false;
+        VkMemoryRequirements req;
+        vkGetBufferMemoryRequirements(c->device, buffer, &req);
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        if (!(req.memoryTypeBits & (1u << dmi_memory_type())) ||
+            !dmi_import(reinterpret_cast<void*>(base), end - base, &memory) ||
+            vkBindBufferMemory(c->device, buffer, memory, 0) != VK_SUCCESS) {
+            vkDestroyBuffer(c->device, buffer, nullptr);
+            if (memory) dmi_free(memory);
+            return false;
+        }
+        e.buffer = buffer;
+        e.offset = address - base;
+        e.direct_memory = memory;
+        e.direct_base = base;
+        direct_count_++;
+        return true;
     }
     bool needs_reset(uint64_t frame) const { return full_ && frame >= reset_frame_ + kResetEvery; }
     VkDeviceSize bytes() const { return gens_[0].arena.bytes() + gens_[1].arena.bytes(); }  // perfil
@@ -1153,6 +1240,7 @@ public:
         active_ ^= 1;
         next.arena.reset();
         next.used = 0;
+        drop_all_direct();  // DMI: las importadas dejan su par en dropped_direct antes de olvidarse
         entries_.clear();
         front_epoch_++;  // las entradas del frente apuntaban a las de entries_
         flat_clear();
@@ -1185,6 +1273,7 @@ public:
         other.in_flight = false;
         other.arena.trim(0);
         other.used = 0;
+        drop_all_direct();  // DMI: las importadas dejan su par en dropped_direct antes de olvidarse
         entries_.clear();
         front_epoch_++;
         flat_clear();
@@ -1372,6 +1461,7 @@ public:
         NVN_LOG("caché de vértices: %s (%zu entradas olvidadas; se vuelven a copiar al usarse)\n",
                 on ? "índice plano" : "unordered_map y frente, como antes (sin_indice_vertices)", size());
         flat_ = on;
+        drop_all_direct();  // DMI: las importadas dejan su par en dropped_direct antes de olvidarse
         entries_.clear();
         front_epoch_++;
         flat_clear();
@@ -1690,6 +1780,7 @@ public:
     void wait_idle() {
         std::lock_guard lock(g_mutex);
         wait_all();
+        retire_direct_drops();
         reap_retired();
         deliver_write_backs(~0ull);  // todo terminado (nvnQueueFinish): todo lo escrito, en la memoria del juego
     }
@@ -2634,9 +2725,12 @@ private:
         uint64_t bytes = 0;
         VkSampler sampler = VK_NULL_HANDLE;
         uint64_t submit = 0;
+        VkBuffer buffer = VK_NULL_HANDLE;  // DMI: un VkBuffer importado de la caché de vértices y su reserva
+        VkDeviceMemory direct_memory = VK_NULL_HANDLE;
     };
     std::vector<Retired> retired_;
     void reap_retired();
+    void retire_direct_drops();  // DMI: los pares importados que la caché de vértices olvidó, a retired_
     // Handles destruidos que una clave de KeptSets puede nombrar: vistas y samplers (reap_retired) y los buffers de los
     // espejos (destroy_mirror); los trozos de staging van aparte (g_staging_destroyed: sin saber cuál, caducan todos).
     // Lo demás que entra en un set 0 no se destruye (el buffer de cuentas de la captura, los samplers y vistas de
@@ -4493,6 +4587,7 @@ void Executor::begin() {
     {
         LoadTimer timer(*this, kLdReap);
         buffer_cache_.reap(completed_.load(std::memory_order_acquire), generations_);
+        retire_direct_drops();
         reap_retired();
         reap_mirrors();
         trim_memory();
@@ -5777,6 +5872,22 @@ void Executor::retire_sampler(VkSampler s) {
 // Destruye lo retirado cuyo último envío ya terminó. Las vistas de una textura van por su serial; los
 // framebuffers, por los handles de las vistas que llevan en la clave (el pase de render, las vistas y el
 // tamaño): un handle de vista destruido puede volver a salir en una vista nueva.
+// DMI: los pares (VkBuffer, reserva importada) que la caché de vértices olvidó pasan a retirados con
+// el último envío como marca: reap_retired los destruye cuando la GPU termina ese envío, que es el
+// último que pudo tenerlos enlazados.
+void Executor::retire_direct_drops() {
+    if (buffer_cache_.dropped_direct.empty()) return;
+    const uint64_t submit = submitted_.load(std::memory_order_relaxed);
+    for (const auto& drop : buffer_cache_.dropped_direct) {
+        Retired r;
+        r.buffer = drop.first;
+        r.direct_memory = drop.second;
+        r.submit = submit;
+        retired_.push_back(r);
+    }
+    buffer_cache_.dropped_direct.clear();
+}
+
 void Executor::reap_retired() {
     if (retired_.empty()) return;
     VkContext* c = vk();
@@ -5797,6 +5908,8 @@ void Executor::reap_retired() {
         }
         note_dead_handle(reinterpret_cast<uint64_t>(r.sampler));  // los sets guardados que lo nombran (KeptSets), fuera
         if (r.sampler) vkDestroySampler(c->device, r.sampler, nullptr);
+        if (r.buffer) vkDestroyBuffer(c->device, r.buffer, nullptr);
+        if (r.direct_memory) dmi_free(r.direct_memory);  // DMI: al liberarla, el hook suelta el objeto KGSL
         if (r.serial) serials.push_back(r.serial);
     }
     retired_.resize(keep);
@@ -6351,6 +6464,7 @@ void Executor::read_flags() {
     buffer_cache_.front = !NVN_FLAG("sin_frente_vertices");
     buffer_cache_.set_flat(!NVN_FLAG("sin_indice_vertices"));
     buffer_cache_.prefetch = !NVN_FLAG("sin_adelanto_vertices");
+    buffer_cache_.dmi = NVN_FLAG("dmi") && dmi_available();
     overlay_bits_on_ = !NVN_FLAG("sin_bits_overlays");
     watch_overlays_ = NVN_FLAG("vigilar_overlays");
     memo_pipeline_ = !NVN_FLAG("sin_memo_pipeline");
