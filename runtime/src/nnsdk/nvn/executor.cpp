@@ -3625,7 +3625,7 @@ private:
     // por una lectura (un SSBO o el origen de una copia que cae en parte en lo de la GPU), que meten en la unión bytes que
     // solo escribe la CPU: si la CPU los reescribe sin un comando, la unión entera se tira.
     bool keep_gpu_overlays_ = true, merge_reads_ = true;
-    bool dmi_overlays_ = false;  // DMI: los overlays nuevos se importan en vez de copiarse (read_flags)
+    bool dmi_on_ = false;  // DMI activo en este ejecutor (read_flags): overlays y subidas importan en vez de copiar
     bool stencil_off_ = false;   // DEPURACIÓN: interruptor sin_stencil (pipelines sin stencil test)
     bool logic_off_ = false;     // interruptor sin_logica: pipelines sin la operación lógica del juego (como antes)
     bool logic_or_off_ = false;  // interruptor sin_or_emulado: sin logicOp, el OR del juego se queda en COPY (como antes)
@@ -6014,6 +6014,12 @@ void Executor::deliver_write_backs(uint64_t up_to) {
         if (st->second.generation != w.generation) continue;  // de antes de que la CPU lo reescribiera
         WriteBackState& ws = st->second;
         auto* game = reinterpret_cast<uint8_t*>(w.address);
+        if (!w.data) {  // DMI (overlay importado): no hay copia que entregar; la referencia pasa a ser la memoria tal
+                        // cual quedó y su huella certifica lo entregado, como si se hubiera copiado byte a byte
+            memcpy(ws.base.data(), game, w.size);
+            delivered_hash_[w.address] = overlay_hash(game, w.size);
+            continue;
+        }
         bool opened = false, cpu_rewrote = false;
         std::vector<std::pair<size_t, size_t>> cpu_runs;  // tramos de páginas que escribió la CPU desde base
         if (ws.watched) nnsdk::watch::collect(w.address, w.size, ws.keys, &cpu_runs);
@@ -6120,6 +6126,13 @@ bool Executor::record_overlay_readbacks() {
     for (auto& [address, o] : overlays_) {
         // Escrito desde la última copia (que se grabó al empezar el envío readback_submit: lo de ese envío va después).
         if (!o.written || o.written < o.readback_submit || o.size > kWriteBackMax) continue;
+        if (o.direct_memory) {  // DMI: lo que la GPU escribió ya está en la memoria del juego: sin copia de lectura,
+                                // solo la marca de entrega (data = nullptr) para renovar la referencia al entregarse
+            o.readback_submit = current;
+            const auto st = wb_state_.find(address);
+            pending_wb_.push_back({current, address, o.size, nullptr, st != wb_state_.end() ? st->second.generation : 0, o.writers});
+            continue;
+        }
         if (o.readback && busy_readbacks_.count(o.readback_data)) continue;  // la anterior aún sin entregar
         if (!o.readback) {
             const int other = 1 - readback_cur_;
@@ -6489,7 +6502,7 @@ void Executor::read_flags() {
     buffer_cache_.set_flat(!NVN_FLAG("sin_indice_vertices"));
     buffer_cache_.prefetch = !NVN_FLAG("sin_adelanto_vertices");
     buffer_cache_.dmi = NVN_FLAG("dmi") && dmi_available();
-    dmi_overlays_ = buffer_cache_.dmi;
+    dmi_on_ = buffer_cache_.dmi;
     overlay_bits_on_ = !NVN_FLAG("sin_bits_overlays");
     watch_overlays_ = NVN_FLAG("vigilar_overlays");
     memo_pipeline_ = !NVN_FLAG("sin_memo_pipeline");
@@ -8275,10 +8288,25 @@ bool Executor::unswizzle_on_gpu() {
 // recorded (no staging or set), and the caller unswizzles on the CPU.
 bool Executor::gpu_unswizzle(const LevelLayout& lv, uint32_t bpb, const uint8_t* src, const Staging::Alloc& out) {
     const VkDeviceSize align = std::max<VkDeviceSize>(vk()->props.limits.minStorageBufferOffsetAlignment, 16);
-    Staging::Alloc tiled = staging_->alloc(lv.size, align);
+    // DMI: con el interruptor puesto y un nivel grande, la entrada del deswizzle es la propia memoria del juego
+    // importada (tiled.data pasa a ser src, que la CPU no toca) y se ahorra su copia al staging; si algo falla, la
+    // copia de siempre. La reserva importada se retira con el envío que la lee (abajo, tras el dispatch).
+    static constexpr uint64_t kImportUnswizzleMin = 256 * 1024;
+    Staging::Alloc tiled;
+    VkDeviceMemory imported_memory = VK_NULL_HANDLE;
+    if (dmi_on_ && lv.size >= kImportUnswizzleMin) {
+        uint64_t imported_base = 0;
+        try_import_overlay(reinterpret_cast<uint64_t>(src), lv.size, &tiled, &imported_memory, &imported_base);
+    }
+    if (!imported_memory) {
+        tiled = staging_->alloc(lv.size, align);
+        if (tiled.data) memcpy(tiled.data, src, lv.size);
+    }
     const VkDescriptorSet set = tiled.data ? descriptor_set(unswizzle_set_layout_) : VK_NULL_HANDLE;
-    if (!set) return false;
-    memcpy(tiled.data, src, lv.size);
+    if (!set) {
+        if (imported_memory) vkDestroyBuffer(vk()->device, tiled.buffer, nullptr), dmi_free(imported_memory);
+        return false;
+    }
     const uint32_t row_bytes = lv.width_blocks * bpb, rows = std::max(lv.depth, 1u) * lv.height_blocks;
     const uint32_t gobs_per_row = lv.row_gobs ? lv.row_gobs : (row_bytes + 63) / 64;
     const uint32_t bh = lv.block_height_gobs, bd = std::max(lv.block_depth, 1u);
@@ -8304,6 +8332,13 @@ bool Executor::gpu_unswizzle(const LevelLayout& lv, uint32_t bpb, const uint8_t*
     vkCmdPushConstants(cmd_, unswizzle_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof params, params);
     vkCmdDispatch(cmd_, gx, gy, 1);
     prof_gpu_unswizzled_++;
+    if (imported_memory) {  // la lectura la hace el envío que se graba ahora: la reserva se retira con él
+        Retired r;
+        r.submit = submitted_.load(std::memory_order_relaxed) + 1;
+        r.buffer = tiled.buffer;
+        r.direct_memory = imported_memory;
+        retired_.push_back(r);
+    }
     return true;
 }
 
@@ -15722,6 +15757,8 @@ VkPipeline Executor::compute_pipeline(const ProgramStage& cs, Layout& l) {
 }
 
 bool Executor::overlay_unchanged(uint64_t address, Overlay& o) {
+    if (o.direct_memory) return true;  // DMI: su contenido es la memoria del juego misma (lo de la CPU y lo de la GPU
+                                       // caen en los mismos bytes): nunca queda desactualizado ni hay huella que mirar
     if (watch_overlays_ && o.watched) {  // vigilado: sin páginas escritas por la CPU desde la última revisión, sigue igual
         overlay_watch_runs_.clear();
         nnsdk::watch::collect(address, o.size, o.watch_keys, &overlay_watch_runs_);
@@ -16480,7 +16517,7 @@ const Executor::Overlay* Executor::make_overlay(uint64_t address, uint64_t size,
     VkDeviceSize slot_size = 0;
     VkDeviceMemory direct_memory = VK_NULL_HANDLE;
     uint64_t direct_base = 0;
-    const bool imported = dmi_overlays_ && try_import_overlay(address, size, &a, &direct_memory, &direct_base);
+    const bool imported = dmi_on_ && try_import_overlay(address, size, &a, &direct_memory, &direct_base);
     if (!imported && !alloc_overlay_slot(size + 256, &a, &slot_size, size)) return nullptr;
     const VkDeviceSize skew = imported ? 0 : (address & 255);
     std::unique_lock wb_lock(wb_mutex_);  // sin una entrega a medias en lo que se copia
