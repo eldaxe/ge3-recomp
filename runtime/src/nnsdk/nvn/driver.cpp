@@ -11,6 +11,8 @@
 #include <string>
 
 #include "adrenotools/driver.h"
+#include "nnsdk/nvn/dmi.h"
+#include "nnsdk/nvn/flags.h"
 #include "nnsdk/nvn/nvn.h"
 
 namespace nvn::driver {
@@ -82,6 +84,24 @@ void* open_custom() {
     return lib;
 }
 
+// Con el interruptor <datos>/dmi: el driver del sistema abierto con libadrenotools y GPU_MAPPING_IMPORT,
+// para que dmi.cpp pueda importar la memoria del juego a la GPU. Si algo falla, nullptr y load() sigue
+// con dlopen como siempre (y el arranque no se entera de más).
+void* open_system_import() {
+    const std::string hooks = library_dir();
+    if (hooks.empty()) return nullptr;
+    void* handle = nullptr;
+    void* lib = adrenotools_open_libvulkan(RTLD_NOW, ADRENOTOOLS_DRIVER_GPU_MAPPING_IMPORT, nullptr, hooks.c_str(),
+                                           nullptr, nullptr, nullptr, &handle);
+    if (!lib || !handle) {
+        NVN_LOG("DMI: libadrenotools no abrió el driver del sistema; se usa dlopen\n");
+        return nullptr;
+    }
+    dmi_set_handle(handle);
+    NVN_LOG("DMI: driver del sistema abierto con libadrenotools (importación de memoria)\n");
+    return lib;
+}
+
 // dl_iterate_phdr: alguna librería cargada desde la carpeta del driver (por el final de la ruta: el linker guarda
 // /data/data/... donde a la app se le dio /data/user/0/...)
 int from_folder(dl_phdr_info* info, size_t, void* data) {
@@ -92,8 +112,10 @@ int from_folder(dl_phdr_info* info, size_t, void* data) {
 
 bool load(bool system) {
     void* lib = system ? nullptr : open_custom();
+    if (!lib && !system && NVN_FLAG("dmi")) lib = open_system_import();
     if (!lib) {
         g_custom = false, g_folder.clear();
+        dmi_set_handle(nullptr);  // este arranque va sin importación (dlopen, o el reintento con el del sistema)
         lib = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
     }
     auto gipa = lib ? reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(lib, "vkGetInstanceProcAddr")) : nullptr;

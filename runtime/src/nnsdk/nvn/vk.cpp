@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "nnsdk/ini.h"
+#include "nnsdk/nvn/dmi.h"
 #include "nnsdk/nvn/driver.h"
 #include "nnsdk/nvn/nvn.h"
 
@@ -358,6 +359,7 @@ bool create(VkContext& c, bool system_driver) {
     }
     vkGetDeviceQueue(c.device, c.queue_family, 0, &c.queue);
     driver::check();
+    dmi_init(c.device, c.memory);  // sin el interruptor dmi no hay handle y no hace nada
     c.shader_float16 = float16.shaderFloat16;
     if (draw_indirect_count) {
         c.draw_indexed_indirect_count = reinterpret_cast<PFN_vkCmdDrawIndexedIndirectCountKHR>(
