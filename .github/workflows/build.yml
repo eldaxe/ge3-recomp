@@ -63,19 +63,17 @@ jobs:
         run: bash tools/setup.sh
       - name: Runtime compute shaders
         run: bash tools/shaders.sh
-      # A push to a branch: the same optimized, release-signed APKs as a tag's release (they install over it), as this
-      # run's artifact instead of a release, to try a change before tagging it. Without the signing secrets only a pull
-      # request from a fork builds (debug); a push fails rather than hand over an unsigned APK.
+      # A push to a branch with the signing secrets set: the same optimized, release-signed APKs as a tag's release
+      # (they install over it), as this run's artifact instead of a release, to try a change before tagging it.
+      # Without the secrets (a fork that doesn't have them): the debug build instead — build_apk.sh signs with the
+      # Android debug keystore, so the artifact installs; it just can't install over the release build.
       - name: Build APK
         env:
           KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_B64 }}
           KS_PASS: ${{ secrets.RELEASE_KS_PASS }}
         run: |
           if [ -z "$KEYSTORE_B64" ] || [ -z "$KS_PASS" ]; then
-            if [ "$GITHUB_EVENT_NAME" = "push" ] || [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
-              echo "::error::Missing the RELEASE_KEYSTORE_B64 / RELEASE_KS_PASS secrets: a branch build is the signed release build, not debug" >&2
-              exit 1
-            fi
+            echo "::notice::RELEASE_KEYSTORE_B64 / RELEASE_KS_PASS not set: building the debug-signed APK"
             bash tools/build_apk.sh
             exit 0
           fi
