@@ -609,11 +609,16 @@ final class SettingsMenu {
                     try { n = v == null ? 65 : Integer.parseInt(v.trim()); } catch (NumberFormatException e) { n = 65; }
                     return n < 50 ? 0 : n < 85 ? 1 : 2;
                 }, v -> ini.set("filter_strength", v == 1 ? null : v == 0 ? "35" : "100"));
-        exclusive(tr("Texture filtering", "纹理过滤"),
-                tr("Anisotropic filtering keeps textures sharp on the ground and walls seen at an angle. 16x is this port's "
-                        + "default; 4x is a little lighter; off is the console's look. For new textures: reopen the game to see "
-                        + "it everywhere.", "各向异性过滤让倾斜视角下的地面和墙面纹理保持清晰。16x 为默认；4x 略轻；关闭为主机原画面。对新加载的纹理生效，重启游戏后全部生效。"),
-                new String[] {"16x", "4x", tr("Off", "关")}, new String[] {null, "af_4x", "sin_af"});
+        choice(tr("Texture filtering", "纹理过滤"),
+                tr("Anisotropic filtering keeps textures sharp on the ground and walls seen at an angle. Off is the default "
+                        + "and the lightest; 4x and 16x are sharper and cost a little GPU time. For new textures: reopen the "
+                        + "game to see it everywhere.", "各向异性过滤让倾斜视角下的地面和墙面纹理保持清晰。默认关闭，负担最轻；4x 与 16x 更清晰，略增 GPU 负担。对新加载的纹理生效，重启游戏后全部生效。"),
+                new String[] {tr("Off", "关"), "4x", "16x"}, () -> has("sin_af") ? 0 : has("af_16x") ? 2 : has("af_4x") ? 1 : 0,
+                v -> {
+                    put("af_4x", v == 1);
+                    put("af_16x", v == 2);
+                    put("sin_af", false);  // (older builds' Off)
+                });
         buildReShade();
         if (gpu == null) gpu = GpuInfo.read(folder);
         header(tr("Detail", "细节"));
@@ -2437,7 +2442,7 @@ final class SettingsMenu {
     // Every switch this menu writes, so Restore default settings also clears their old files (TV mode and the face buttons too;
     // the debug-only ones the runtime knows stay as they are).
     private static final String[] SWITCHES = {
-        "60fps", "fps_20", "fps_25", "fps_40", "fps_45", "sin_fsr", "af_4x", "sin_af", "no_hud_frametime", "no_hud_cpu",
+        "60fps", "fps_20", "fps_25", "fps_40", "fps_45", "sin_fsr", "af_4x", "af_16x", "sin_af", "no_hud_frametime", "no_hud_cpu",
         "no_hud_gpu", "no_hud_ram", "no_hud_heat", "no_hud_shaders", "lsfg", "lsfg_flujo_50", "lsfg_flujo_100", "lsfg_media",
         "lsfg_guarda", "sin_sombras", "sin_sombras_dinamicas", "sombras_media", "sombras_baja", "texturas_media", "texturas_baja", "resolution_240", "resolution_360", "resolution_432", "resolution_480",
         "resolution_576", "resolution_648", "resolution_720", "ge3_res_240", "ge3_res_360", "ge3_res_480", "ge3_res_540", "ge3_res_720", "ge3_res_810", "ge3_res_900", "ge3_res_1080", "ge3_res_1440", "dynres_standard", "dynres_wide", "sin_precalentado", "sin_pipelines_async", "pipeline_threads_1", "pipeline_threads_2",

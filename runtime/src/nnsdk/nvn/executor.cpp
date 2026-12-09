@@ -8653,17 +8653,18 @@ VkSampler Executor::sampler(Sampler* s, const Texture* t) {
     si.addressModeV = wrap(d.wrap[1]);
     si.addressModeW = wrap(d.wrap[2]);
     si.mipLodBias = d.lod_bias;
-    // Anisotrópico: el que pide el juego (antes se ignoraba y el suelo y las paredes se emborronaban en ángulo), y como
-    // mínimo 16x en las texturas con mipmaps y filtro lineal (2026-11-15, en Xenoblade DE: nitidez antes que nada;
-    // antes 4x; llevado a todos los ports). <datos>/af_4x al crear el sampler: el mínimo de 4x de antes. sin_af: sin
-    // anisotrópico.
+    // Anisotropic filtering (Settings → Texture filtering, read as each sampler is made): off by default in GOD EATER 3
+    // (none, the game's own request included: lighter on the GPU). af_16x / af_4x: the game's own request, and at least
+    // 16x / 4x on textures with mipmaps and linear filtering (sharp ground and walls seen at an angle). sin_af (older
+    // builds' Off) stays off.
     {
         const bool mip_linear = si.minFilter == VK_FILTER_LINEAR && d.min_filter >= 2;
+        const bool af_16 = NVN_FLAG("af_16x"), af_4 = !af_16 && NVN_FLAG("af_4x");
         float af = d.max_anisotropy;
-        const float af_floor = NVN_FLAG("af_4x") ? 4.0f : 16.0f;
+        const float af_floor = af_16 ? 16.0f : 4.0f;
         if (mip_linear && !game_af && (!d.compare_mode || legacy_af)) af = std::max(af, af_floor);
         af = std::min(af, vk()->props.limits.maxSamplerAnisotropy);
-        si.anisotropyEnable = af > 1.0f && !NVN_FLAG("sin_af") ? VK_TRUE : VK_FALSE;
+        si.anisotropyEnable = af > 1.0f && (af_16 || af_4) && !NVN_FLAG("sin_af") ? VK_TRUE : VK_FALSE;
         si.maxAnisotropy = si.anisotropyEnable ? af : 1.0f;
     }
     if (force_nearest) {
