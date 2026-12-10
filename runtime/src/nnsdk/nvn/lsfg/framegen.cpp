@@ -170,7 +170,9 @@ private:
     bool set_up_ = false;
 
     uint64_t warm_ = 0;  // frames seguidos copiados a la cadena (0: hay que volver a calentar)
-    Clock::time_point last_{}, hold_until_{}, guard_until_{}, resumed_{}, settle_until_{};
+    Clock::time_point last_{}, hold_until_{}, guard_until_{}, resumed_{}, settle_until_{}, failed_until_{};
+    int fail_count_ = 0;  // fallos seguidos sin generar: a los 3, apagado hasta apagar y encender
+    bool pace_on_ = false;  // generando: el ritmo tiene histéresis (no parpadea al borde)
     double ema_ = 0;
     int late_run_ = 0, window_n_ = 0, backoff_ = 0;
     double window_sum_ = 0;
@@ -201,22 +203,32 @@ uint32_t FrameGen::swapchain_images(const VkSurfaceCapabilitiesKHR& caps) {
     return caps.maxImageCount ? std::min(n, caps.maxImageCount) : n;
 }
 
-// Un error de Vulkan o de la DLL: sin LSFG hasta reiniciar el juego. Lo que hubiera en vuelo se queda (no se
-// sabe si la GPU lo sigue leyendo); el juego sigue con el camino de siempre.
+// Un error de Vulkan o de la DLL: sin generar un rato y a reintentar (antes era hasta reiniciar el juego, y un
+// error pasajero -- la superficie perdida al girar o volver de segundo plano, un present que falla una vez --
+// dejaba la generación apagada toda la sesión aunque el ajuste siguiera encendido, sin que apagarlo y encenderlo
+// lo arreglara). Lo que hubiera en vuelo se queda (no se sabe si la GPU lo sigue leyendo); el juego sigue con el
+// camino de siempre. A los 3 fallos seguidos sin generar, apagado hasta apagar y encender el ajuste.
 void FrameGen::disable(const std::string& why) {
     if (state_ == State::Failed) return;
     state_ = State::Failed;
-    NVN_LOG("lsfg: desactivado en esta sesión: %s\n", why.c_str());
+    failed_until_ = Clock::now() + std::chrono::seconds(5);
+    fail_count_++;
+    enabled_ = announced_ = pace_on_ = false;
+    warm_ = 0;
+    if (chain_) retire();
+    NVN_LOG("lsfg: desactivado (%s); reintento %d en 5 s, o al apagar y encender\n", why.c_str(), fail_count_);
 }
 
 bool FrameGen::setup() {
     if (set_up_) return true;
     VkContext* c = vk();
-    VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
-    pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-    pci.queueFamilyIndex = c->queue_family;
-    if (VkResult r = vkCreateCommandPool(c->device, &pci, nullptr, &pool_); r != VK_SUCCESS)
-        return disable(std::string("vkCreateCommandPool: ") + vk_result_name(r)), false;
+    if (!pool_) {  // (un reintento tras un fallo a mitad de setup no crea otro)
+        VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        pci.queueFamilyIndex = c->queue_family;
+        if (VkResult r = vkCreateCommandPool(c->device, &pci, nullptr, &pool_); r != VK_SUCCESS)
+            return disable(std::string("vkCreateCommandPool: ") + vk_result_name(r)), false;
+    }
     for (Slot& s : slots_) {
         VkCommandBuffer cmds[2];
         VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
@@ -671,7 +683,8 @@ void FrameGen::present(Window& w, Texture* t) {
     const Clock::time_point now = Clock::now();
     const double dt = last_ == Clock::time_point{} ? 0.0 : ms_between(last_, now);
     last_ = now;
-    if (state_ == State::Failed || (!on && !enabled_ && !chain_ && !retired_)) return;  // apagado: casi gratis
+    if (!on && !enabled_ && !chain_ && !retired_ && state_ != State::Failed) return;  // apagado: casi gratis
+    if (state_ == State::Failed && on && (fail_count_ >= 3 || now < failed_until_)) return;  // en espera de reintento
     VkContext* c = vk();
     if (!c || !w.swapchain) return;
     // Primero el del ejecutor (lee t->image, que el juego puede rehacer) y luego el de la cola: el mismo orden que
@@ -681,11 +694,23 @@ void FrameGen::present(Window& w, Texture* t) {
     poll_slots();
     poll_job();
     reap(false);
-    if (state_ == State::Failed) return;
+    if (state_ == State::Failed) {
+        if (!on) {  // apagar el ajuste limpia el fallo: al encenderlo se reintenta desde cero
+            state_ = State::Off;
+            fail_count_ = 0;
+            enabled_ = missing_dll_ = announced_ = false;
+            if (chain_) retire();
+            return;
+        }
+        if (fail_count_ >= 3 || now < failed_until_) return;
+        state_ = State::Off;
+        NVN_LOG("lsfg: reintentando tras el fallo\n");
+    }
 
     if (!on) {
         if (enabled_) NVN_LOG("lsfg: apagado\n");
-        enabled_ = missing_dll_ = announced_ = false;
+        enabled_ = missing_dll_ = announced_ = pace_on_ = false;
+        fail_count_ = 0;
         if (chain_) retire();
         return;
     }
@@ -786,8 +811,12 @@ void FrameGen::present(Window& w, Texture* t) {
                           : vblank * (vk()->display_timing ? std::max(1, vblanks / std::max(m, 1)) : 1);
     // (MH Stories 2 presents with interval 1 and the port's limiter keeps it at 30: the pace is the limiter's period,
     // whatever interval the game asks for. With interval 2 required nothing was ever generated here.)
-    const bool pace_ok = target ? m >= 2 && ema_ >= kTooFastMs * 0.6
-                                : ema_ >= kTooFastMs && frame_period_ns() >= 32'000'000;
+    // Con histéresis: para empezar hace falta el ritmo de siempre, pero una vez generando no se para por un
+    // bache de la media (antes cada cruce del umbral apagaba y obligaba a recalentar: parpadeaba apagado).
+    const bool pace_ok = target ? m >= 2 && ema_ >= kTooFastMs * (pace_on_ ? 0.45 : 0.6)
+                                : ema_ >= (pace_on_ ? kTooFastMs * 0.8 : kTooFastMs) &&
+                                      frame_period_ns() >= 32'000'000;
+    pace_on_ = pace_ok;
     if (pace_ok == pace_logged_) {
         pace_logged_ = !pace_ok;
         if (!pace_ok)
@@ -796,13 +825,13 @@ void FrameGen::present(Window& w, Texture* t) {
     }
     if (!pace_ok) {
         skip_pace_++;
-        warm_ = 0;
+        warm_ = std::min<uint64_t>(warm_, kWarmFrames - 1);  // un frame fresco y se vuelve, sin recalentar entero
         return;
     }
     if (dt > kHitchMs) hold_until_ = now + std::chrono::seconds(1);
     if (now < hold_until_) {
         skip_hold_++;
-        warm_ = 0;
+        warm_ = std::min<uint64_t>(warm_, kWarmFrames - 1);
         return;
     }
     // The guard's limits follow the pace: late is 14 % past a real frame's time (38 ms at 30 fps), and the mean under
@@ -814,7 +843,7 @@ void FrameGen::present(Window& w, Texture* t) {
     }
     if (!guard(dt, now, guarded)) {
         skip_guard_++;
-        warm_ = 0;
+        warm_ = std::min<uint64_t>(warm_, kWarmFrames - 1);
         return;
     }
 
@@ -824,7 +853,7 @@ void FrameGen::present(Window& w, Texture* t) {
         if (e.pending) {
             if (vkWaitForFences(c->device, 1, &e.done, VK_TRUE, kSlotWaitNs) != VK_SUCCESS) {
                 skip_busy_++;
-                warm_ = 0;
+                warm_ = std::min<uint64_t>(warm_, kWarmFrames - 1);
                 return;
             }
             e.pending = false;
@@ -833,7 +862,7 @@ void FrameGen::present(Window& w, Texture* t) {
         VkResult r = vkWaitForFences(c->device, 1, &s.done, VK_TRUE, kSlotWaitNs);
         if (r == VK_TIMEOUT) {
             skip_busy_++;
-            warm_ = 0;
+            warm_ = std::min<uint64_t>(warm_, kWarmFrames - 1);
             return;
         }
         if (r != VK_SUCCESS) return disable(std::string("vkWaitForFences: ") + vk_result_name(r));
@@ -905,6 +934,7 @@ void FrameGen::present(Window& w, Texture* t) {
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR && r != VK_ERROR_OUT_OF_DATE_KHR)
         return disable(std::string("vkQueuePresentKHR: ") + vk_result_name(r));
     generated_++;
+    fail_count_ = 0;
     hud::generated_frame();
     last_id_ = when.presentID;
     total_generated_++;
