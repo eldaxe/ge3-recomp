@@ -299,8 +299,10 @@ struct GameCond {
 HostCond g_any_cond;
 pthread_mutex_t g_any_pm = PTHREAD_MUTEX_INITIALIZER;
 std::atomic<uint64_t> g_any_gen{0};
+std::atomic<uint32_t> g_any_waiters{0};  // hilos dentro de wait_any (ver allí: se apunta antes de mirar)
 
 void notify_any() {
+    if (!g_any_waiters.load(std::memory_order_acquire)) return;  // nadie espera: ni mutex ni broadcast
     pthread_mutex_lock(&g_any_pm);
     g_any_gen++;
     pthread_cond_broadcast(&g_any_cond.c);
@@ -310,8 +312,9 @@ void notify_any() {
 struct HostEvent {
     HostMutex lock{false};
     HostCond cond;
-    bool signaled = false;
+    std::atomic<bool> signaled{false};  // atómico: is_signaled (MultiWait) mira sin tomar el cerrojo
     bool auto_clear = false;
+    uint32_t waiters = 0;  // con lock: set() solo despierta si hay quien espere
 
     // signal y set devuelven si el evento no estaba ya señalado (YieldThread: quien señala algo que alguien consumió
     // está moviendo a otro hilo, no esperando a ciegas).
@@ -323,16 +326,16 @@ struct HostEvent {
     // Sin avisar a WaitAny (notify_any toma su propio mutex: quien llame con otro cerrojo tomado lo hace después).
     bool set() {
         pthread_mutex_lock(&lock.m);
-        const bool changed = !signaled;
-        signaled = true;
-        auto_clear ? pthread_cond_signal(&cond.c) : pthread_cond_broadcast(&cond.c);
+        const bool changed = !signaled.exchange(true, std::memory_order_acq_rel);
+        if (waiters) auto_clear ? pthread_cond_signal(&cond.c) : pthread_cond_broadcast(&cond.c);
         pthread_mutex_unlock(&lock.m);
         return changed;
     }
     bool wait(int64_t timeout_ns = -1) {
         int64_t end = timeout_ns < 0 ? -1 : now_ns() + timeout_ns;
         pthread_mutex_lock(&lock.m);
-        while (!signaled) {
+        waiters++;
+        while (!signaled.load(std::memory_order_acquire)) {
             if (end < 0) {
                 cond.wait(&lock.m);
                 continue;
@@ -341,24 +344,16 @@ struct HostEvent {
             int64_t left = end - now_ns();
             if (left <= 0 || !cond.wait(&lock.m, left)) break;
         }
-        bool got = signaled;
-        if (got && auto_clear) signaled = false;
+        bool got = signaled.load(std::memory_order_acquire);
+        if (got && auto_clear) signaled.store(false, std::memory_order_release);
+        waiters--;
         pthread_mutex_unlock(&lock.m);
         return got;
     }
     bool try_take() { return wait(0); }
-    // Para MultiWait: mira sin consumir.
-    bool is_signaled() {
-        pthread_mutex_lock(&lock.m);
-        bool s = signaled;
-        pthread_mutex_unlock(&lock.m);
-        return s;
-    }
-    void clear() {
-        pthread_mutex_lock(&lock.m);
-        signaled = false;
-        pthread_mutex_unlock(&lock.m);
-    }
+    // Para MultiWait: mira sin consumir (sin cerrojo: el escaneo de holders lo llama por cada holder).
+    bool is_signaled() { return signaled.load(std::memory_order_acquire); }
+    void clear() { signaled.store(false, std::memory_order_release); }
 };
 
 // TimerEvent como el del SDK: no hay hilo que lo dispare, se recalcula al mirarlo (Wait, MultiWait) con el
@@ -1133,6 +1128,10 @@ bool holder_signaled(const HostHolder& h, int64_t now, int64_t* wake) {
 // end: plazo absoluto (kForever = sin plazo; ya vencido = solo mirar).
 MultiWaitHolderType* wait_any(MultiWaitType* w, int64_t end) {
     HostMultiWait& mw = g_multiwaits.get(w);
+    // Apuntado antes de mirar los holders: quien señala durante el escaneo ve el contador y avisa (la generación
+    // cambia y no se duerme); quien señaló antes se ve en el escaneo. Sin esto, notify_any no puede saltarse.
+    g_any_waiters.fetch_add(1, std::memory_order_acq_rel);
+    struct AnyWaiter { ~AnyWaiter() { g_any_waiters.fetch_sub(1, std::memory_order_acq_rel); } } any_waiter;
     for (;;) {
         const uint64_t gen = g_any_gen.load();
         const int64_t now = now_ns();
@@ -1802,17 +1801,26 @@ uint64_t spin_ticks() {
     asm volatile("mrs %0, cntvct_el0" : "=r"(v));
     return v;
 }
-uint64_t spin_ticks_of(int64_t ns) {
-    uint64_t f;
-    asm volatile("mrs %0, cntfrq_el0" : "=r"(f));
-    return f * static_cast<uint64_t>(ns) / 1'000'000'000;
+uint64_t tick_frequency() {
+    static const uint64_t f = [] {
+        uint64_t v;
+        asm volatile("mrs %0, cntfrq_el0" : "=r"(v));
+        return v;
+    }();
+    return f;
 }
+uint64_t spin_ticks_of(int64_t ns) { return tick_frequency() * static_cast<uint64_t>(ns) / 1'000'000'000; }
 }  // namespace
 
 void YieldThread() {
     SpinState& s = t_spin;
     const uint64_t now = spin_ticks();
-    const bool tight = s.last_end != 0 && now - s.last_end < spin_ticks_of(kSpinGapNs);
+    // Umbrales en ticks, calculados una vez (cntfrq no cambia): YieldThread se llama en bucles de espera.
+    static const uint64_t gap_ticks = spin_ticks_of(kSpinGapNs);
+    static const uint64_t apart_ticks = spin_ticks_of(kSpinApartNs);
+    static const uint64_t spin_ticks_limit = spin_ticks_of(kSpinNs);
+    static const uint64_t second_ticks = spin_ticks_of(1'000'000'000);
+    const bool tight = s.last_end != 0 && now - s.last_end < gap_ticks;
     if (!tight) s.tight_since = now;
     if (!tight || s.busy) s.blind_since = now;
     s.busy = false;
@@ -1820,11 +1828,11 @@ void YieldThread() {
         g_yield_calls.fetch_add(256, std::memory_order_relaxed);
         s.calls = 0;
     }
-    if (now - s.tight_since >= spin_ticks_of(kSpinApartNs) && now >= s.next_note) {
-        s.next_note = now + spin_ticks_of(1'000'000'000);
+    if (now - s.tight_since >= apart_ticks && now >= s.next_note) {
+        s.next_note = now + second_ticks;
         note_spinning_thread();
     }
-    if (now - s.blind_since >= spin_ticks_of(kSpinNs) && !NVN_FLAG("sin_freno_yield")) {
+    if (now - s.blind_since >= spin_ticks_limit && !NVN_FLAG("sin_freno_yield")) {
         g_yield_naps.fetch_add(1, std::memory_order_relaxed);
         const timespec nap{0, static_cast<long>(kSpinNapNs)};
         nanosleep(&nap, nullptr);
@@ -1928,11 +1936,7 @@ Tick GetSystemTickOrdered() {
     t_spin.busy = true;
     return Tick{game_tick(static_cast<int64_t>(v))};
 }
-int64_t GetSystemTickFrequency() {
-    uint64_t f;
-    asm volatile("mrs %0, cntfrq_el0" : "=r"(f));
-    return static_cast<int64_t>(f);
-}
+int64_t GetSystemTickFrequency() { return static_cast<int64_t>(tick_frequency()); }
 TimeSpan ConvertToTimeSpan(Tick tick) {
     __int128 ns = static_cast<__int128>(tick.value) * 1'000'000'000 / GetSystemTickFrequency();
     return TimeSpan{static_cast<int64_t>(ns)};
